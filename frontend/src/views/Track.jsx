@@ -1,7 +1,8 @@
 import { useDeferredValue, useMemo, useState } from "react";
-import { ArrowRight, ArrowsClockwise, Database, X } from "@phosphor-icons/react";
+import { ArrowRight, ArrowsClockwise, CheckCircle, Circle, Database, WarningCircle, X } from "@phosphor-icons/react";
 import { CarrierSelect, Notice, SearchField, ShipmentTable, Spinner } from "../components.jsx";
-import { CATEGORIES, daysFromToday, formatDate, formatDateTime, matchesQuery, relativeDays, timeAgo } from "../lib.js";
+import { CATEGORIES, daysFromToday, formatDate, formatDateTime, matchesQuery, milestoneState, relativeDays, timeAgo } from "../lib.js";
+import { ShipLoader } from "../Animations.jsx";
 
 const CATEGORY_COLUMNS = ["date", "exitNo", "bl", "type", "consignee", "destination", "agent", "eta"];
 
@@ -12,32 +13,63 @@ function statusTone(code) {
   return "";
 }
 
-// An event is planned when the carrier says so, or when it is dated in the future
-// and the carrier did not say either way.
-const isPlanned = (event) => event.isActual === false || (event.isActual == null && Date.parse(event.date) > Date.now());
+const when = (event) => {
+  const time = Date.parse(event.date);
+  return Number.isNaN(time) ? Infinity : time;
+};
+
+const GROUPS = [
+  { id: "attention", label: "Delayed or pending", icon: WarningCircle, weight: "fill", states: ["delayed", "pending"], order: (a, b) => when(a) - when(b) },
+  { id: "upcoming", label: "Upcoming", icon: Circle, weight: "regular", states: ["upcoming"], order: (a, b) => when(a) - when(b) },
+  { id: "completed", label: "Completed", icon: CheckCircle, weight: "fill", states: ["completed"], order: (a, b) => when(b) - when(a) }
+];
+
+function statusNote(event, state) {
+  if (state === "pending") return "No date from the carrier";
+  if (state === "delayed") return `Expected ${relativeDays(daysFromToday(event.date))}, not confirmed by the carrier`;
+  return "";
+}
 
 function Timeline({ events }) {
   if (!events.length) return <p className="empty">The carrier returned no milestones for this BL.</p>;
-  const planned = events.filter(isPlanned);
-  const actual = events.filter((event) => !isPlanned(event)).reverse();
-  const item = (event, index, kind) => (
-    <li key={`${event.id}-${index}`} className={`tl-item ${kind}`}>
-      <span className="tl-dot" />
-      <div>
-        <div className="tl-title">
-          <strong>{event.title}</strong>
-          {kind === "is-latest" && <span className="badge badge-accent">Latest</span>}
-          {kind === "is-planned" && <span className="badge">Planned</span>}
-        </div>
-        <small className="muted">{[event.location, event.transport, formatDateTime(event.date)].filter(Boolean).join(" · ")}</small>
-      </div>
-    </li>
-  );
+  const sorted = events.map((event) => ({ event, state: milestoneState(event) }));
+  const groups = GROUPS.map((group) => ({
+    ...group,
+    items: sorted.filter((item) => group.states.includes(item.state)).sort((a, b) => group.order(a.event, b.event))
+  }));
   return (
-    <ol className="timeline">
-      {planned.map((event, i) => item(event, i, "is-planned"))}
-      {actual.map((event, i) => item(event, i, i === 0 ? "is-latest" : ""))}
-    </ol>
+    <>
+      <ul className="tl-summary" aria-label="Milestone summary">
+        {groups.map(({ id, label, icon: Icon, weight, items }) => (
+          <li key={id} className={`tl-count is-${id} ${items.length ? "" : "is-zero"}`}>
+            <Icon size={15} weight={weight} aria-hidden="true" />
+            <strong>{items.length}</strong> {label.toLowerCase()}
+          </li>
+        ))}
+      </ul>
+      {groups.filter((group) => group.items.length).map(({ id, label, icon: Icon, weight, items }) => (
+        <section key={id} className={`tl-group is-${id}`}>
+          <h4>{label}</h4>
+          <ol className="timeline">
+            {items.map(({ event, state }, index) => (
+              <li key={`${event.id}-${index}`} className={`tl-item is-${state}`}>
+                <Icon size={15} weight={weight} className="tl-icon" aria-hidden="true" />
+                <div>
+                  <div className="tl-title">
+                    <strong>{event.title}</strong>
+                    {id === "completed" && index === 0 && <span className="badge badge-ok">Latest</span>}
+                    {state === "delayed" && <span className="badge badge-danger">Delayed</span>}
+                    {state === "pending" && <span className="badge badge-wait">Pending</span>}
+                  </div>
+                  <small className="muted">{[event.location, event.transport, event.containerNumber, formatDateTime(event.date)].filter(Boolean).join(" · ")}</small>
+                  {statusNote(event, state) && <small className="tl-note">{statusNote(event, state)}</small>}
+                </div>
+              </li>
+            ))}
+          </ol>
+        </section>
+      ))}
+    </>
   );
 }
 
@@ -157,7 +189,7 @@ export function TrackView({ category, onCategory, data, onOpen, onTrack, track }
         </div>
       )}
 
-      {track.loading && !track.shipment && <p className="loading"><Spinner /> Asking the carrier for the latest events…</p>}
+      {track.loading && !track.shipment && <div className="track-loading"><ShipLoader label="Asking the carrier for the latest events…" hint="Following the vessel from port to port" /></div>}
       {track.shipment && (
         <ShipmentResult
           shipment={track.shipment}

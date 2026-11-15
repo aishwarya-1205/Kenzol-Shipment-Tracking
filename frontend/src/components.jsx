@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowUpRight, ArrowsClockwise, CaretDown, CheckCircle, MagnifyingGlass, WarningCircle, X } from "@phosphor-icons/react";
+import { ArrowUpRight, ArrowsClockwise, CaretDown, CheckCircle, MagnifyingGlass, PencilSimple, WarningCircle, X } from "@phosphor-icons/react";
 import { ALERT_DAYS, CARRIERS, formatAmount, formatDate, parseAmount, relativeDays, updateShipment } from "./lib.js";
 
 export function Spinner({ size = 15 }) {
@@ -150,21 +150,26 @@ function Detail({ label, children }) {
 function formFrom(shipment) {
   return {
     chequeAmount: shipment.chequeAmount === null ? "" : String(shipment.chequeAmount),
-    refundDate: /^\d{4}-\d{2}-\d{2}$/.test(shipment.refundDate || "") ? shipment.refundDate : "",
+    chequeDate: shipment.chequeDate || "",
     refundReceived: shipment.refundStatus === "Received",
     telexStatus: shipment.telexStatus === "Released" ? "Released" : "Pending",
     paymentReceived: shipment.paymentStatus === "Received"
   };
 }
 
-export function ShipmentDrawer({ shipment, onClose, onSaved, onTrack }) {
+export function ShipmentDrawer({ shipment, onClose, onSaved, onTrack, onEdit }) {
   const [form, setForm] = useState(() => formFrom(shipment));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const closeRef = useRef(null);
 
+  // Pages refresh when anyone saves. That must not wipe what this person is typing, so the form
+  // only follows the new values while it has no unsaved edits of its own.
+  const lastInitial = useRef(formFrom(shipment));
   useEffect(() => {
-    setForm(formFrom(shipment));
+    const next = formFrom(shipment);
+    setForm((prev) => (JSON.stringify(prev) === JSON.stringify(lastInitial.current) ? next : prev));
+    lastInitial.current = next;
     setError("");
   }, [shipment]);
 
@@ -179,7 +184,7 @@ export function ShipmentDrawer({ shipment, onClose, onSaved, onTrack }) {
   const amount = parseAmount(form.chequeAmount);
   const changes = {};
   if (form.chequeAmount !== initial.chequeAmount && !Number.isNaN(amount)) changes.chequeAmount = amount;
-  if (form.refundDate !== initial.refundDate) changes.refundDate = form.refundDate || null;
+  if (form.chequeDate !== initial.chequeDate) changes.chequeDate = form.chequeDate || null;
   if (form.refundReceived !== initial.refundReceived) changes.refundStatus = form.refundReceived ? "Received" : null;
   if (shipment.bl && form.telexStatus !== initial.telexStatus) changes.telexStatus = form.telexStatus;
   if (form.paymentReceived !== initial.paymentReceived) changes.paymentStatus = form.paymentReceived ? "Received" : null;
@@ -237,10 +242,15 @@ export function ShipmentDrawer({ shipment, onClose, onSaved, onTrack }) {
                 <input className={Number.isNaN(amount) ? "is-invalid" : ""} value={form.chequeAmount} onChange={set("chequeAmount")} inputMode="decimal" placeholder="0.00" />
               </label>
               <label className="form-field">
-                <span>Cheque refund due</span>
-                <input type="date" value={form.refundDate} onChange={set("refundDate")} />
+                <span>Cheque issue date <small className="muted">filled by scanning</small></span>
+                <input type="date" value={form.chequeDate} onChange={set("chequeDate")} />
               </label>
             </div>
+            {shipment.chequeIssued && (
+              <p className="hint muted">
+                Issued {formatDate(shipment.chequeIssued)}{shipment.chequeIssuedEstimated ? " (declaration date until the cheque date is scanned)" : ""} · refund reminder from {formatDate(shipment.refundRemindOn)} · cheque valid until {formatDate(shipment.chequeExpiresOn)}
+              </p>
+            )}
             {shipment.bl && (
               <div className="form-field">
                 <span>Telex status <small className="muted">applies to every row of this BL</small></span>
@@ -264,6 +274,7 @@ export function ShipmentDrawer({ shipment, onClose, onSaved, onTrack }) {
             {Number.isNaN(amount) && <p className="form-error">Cheque amount must be a number with up to 2 decimals.</p>}
             {error && <p className="form-error">{error}</p>}
             <div className="drawer-actions">
+              <button type="button" className="btn" onClick={() => onEdit(shipment.row)}><PencilSimple size={14} /> Edit details</button>
               {shipment.bl && <button type="button" className="btn" onClick={() => onTrack(shipment.bl)}>Track BL <ArrowUpRight size={14} /></button>}
               <button type="submit" className="btn btn-primary" disabled={!dirty || saving || Number.isNaN(amount)}>
                 {saving && <Spinner />} {saving ? "Saving…" : "Save changes"}

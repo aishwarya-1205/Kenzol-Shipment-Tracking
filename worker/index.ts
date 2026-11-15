@@ -1,7 +1,7 @@
 // Cloudflare Worker port of backend/main.py (FastAPI).
 // Excel workbook -> D1 tables `meta` and `rows` (see schema.sql).
 import { zipSync, strToU8 } from "fflate";
-import { DATE_COLUMNS, daysBetween, toIsoDate } from "../shared/dates.mjs";
+import { DATE_COLUMNS, addDays, daysBetween, toIsoDate } from "../shared/dates.mjs";
 
 export interface Env {
   DB: any; // D1 database
@@ -9,6 +9,14 @@ export interface Env {
   SAFECUBE_API?: string;
   MCL_SCAC?: string;
   APP_TIMEZONE?: string;
+  SCANNER_URL?: string;
+  SCANNER_API_KEY?: string;
+  // Scanned documents live in this Cloud Storage bucket; GCS_SIGNER_KEY is the JSON key of a
+  // read-only service account, used to sign short-lived links for viewing them.
+  DOCUMENTS_BUCKET?: string;
+  GCS_SIGNER_KEY?: string;
+  BOOTSTRAP_ADMIN_PASSWORD?: string;
+  PASSWORD_ITERATIONS?: string;
 }
 
 const PROVIDER_URL = "https://api.sinay.ai/container-tracking/api/v2/shipment";
@@ -17,17 +25,19 @@ const SEALINES_URL = "https://api.sinay.ai/container-tracking/api/v2/sealines";
 class HttpError extends Error {
   status: number;
   detail: string;
-  constructor(status: number, detail: string) {
+  extra: Record<string, unknown>;
+  constructor(status: number, detail: string, extra: Record<string, unknown> = {}) {
     super(detail);
     this.status = status;
     this.detail = detail;
+    this.extra = extra;
   }
 }
 
-function json(body: unknown, status = 200): Response {
+function json(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "content-type": "application/json", "cache-control": "no-store" },
+    headers: { "content-type": "application/json", "cache-control": "no-store", ...headers },
   });
 }
 
@@ -359,6 +369,9 @@ const REGISTER_COLUMNS = [
   "Date",
 ];
 const ALERT_DAYS = 15;
+// A deposit cheque is valid for 45 days from issue; the refund is chased from day 30.
+const REFUND_REMINDER_DAYS = 30;
+const CHEQUE_VALID_DAYS = 45;
 const RECEIVED = "Received";
 
 // Fields the dashboard may change. "bl" fields describe the whole Bill of Lading, so
@@ -366,7 +379,8 @@ const RECEIVED = "Received";
 // belong to one customs exit / cheque.
 const EDITABLE: Record<string, { header: string; scope: "row" | "bl"; values?: string[]; kind?: "amount" | "date" }> = {
   chequeAmount: { header: "CHEQUE AMOUNT", scope: "row", kind: "amount" },
-  refundDate: { header: "CHEQUE REFUND DATE", scope: "row", kind: "date" },
+  // Only when the cheque was issued on another day than the register's Date.
+  chequeDate: { header: "CHEQUE DATE", scope: "row", kind: "date" },
   refundStatus: { header: "REFUND STATUS", scope: "row", values: [RECEIVED] },
   telexStatus: { header: "TELEX STATUS", scope: "bl", values: ["Pending", "Released"] },
   paymentStatus: { header: "PAYMENT STATUS", scope: "bl", values: [RECEIVED] },
@@ -504,7 +518,7 @@ const displayDate = (value: any) => (value === null || value === undefined ? nul
 /* Endpoints                                                           */
 /* ------------------------------------------------------------------ */
 
-async function updateExcel(env: Env, blNumber: string, carrier: string | null) {
+async function updateExcel(env: Env, user: User, blNumber: string, carrier: string | null) {
   const shipment = await trackShipment(env, blNumber, carrier);
   const providerRoute = shipment.providerRoute || {};
   const containerNumbers: string[] = (shipment.containers || [])
@@ -553,21 +567,24 @@ async function updateExcel(env: Env, blNumber: string, carrier: string | null) {
   const rowsUpdated: number[] = [];
   const createdNewRow = matching.length === 0;
   if (createdNewRow) {
-    const next = Math.max(2, ...rows.map((r) => r.rownum + 1));
+    const next = await nextRownum(env);
     stmts.push(
       env.DB.prepare("INSERT INTO rows(rownum, bl_key, data) VALUES (?, ?, ?)").bind(
         next,
         blKeyOf(updates[blHeader]),
         JSON.stringify(updates)
-      )
+      ),
+      auditStmt(env, user, "row.create", next, `Added row ${next} by syncing BL ${blNumber} from the carrier`, diffFields({}, updates))
     );
     rowsUpdated.push(next);
   } else {
     // Existing rows keep the BL as typed (it may list several BLs).
     delete updates[blHeader];
     for (const r of matching) {
+      const changes = diffFields(r.data, { ...r.data, ...updates });
       Object.assign(r.data, updates);
       stmts.push(saveRowStmt(env, r.rownum, r.data, blHeader));
+      if (Object.keys(changes).length) stmts.push(auditStmt(env, user, "row.update", r.rownum, `Synced row ${r.rownum} from the carrier for BL ${blNumber}`, changes));
       rowsUpdated.push(r.rownum);
     }
   }
@@ -590,7 +607,9 @@ async function updateExcel(env: Env, blNumber: string, carrier: string | null) {
 async function excelSummary(env: Env, all = false) {
   const { headers, meta } = await loadHeaders(env);
   const hm = headerMapOf(headers);
-  const columns = all ? headers : REGISTER_COLUMNS.filter((c) => hm.has(c.toLowerCase()));
+  // Columns the app writes appear in the full view even before any row has a value in them.
+  const appColumns = Object.values(EDITABLE).map((spec) => spec.header).filter((h) => !hm.has(h.toLowerCase()));
+  const columns = all ? [...headers, ...appColumns] : REGISTER_COLUMNS.filter((c) => hm.has(c.toLowerCase()));
   const rows: any[] = [];
   for (const r of await loadRows(env)) {
     const data = JSON.parse(r.data);
@@ -645,20 +664,34 @@ async function loadShipments(env: Env): Promise<{ shipments: Shipment[]; meta: R
     const type = text(data, "TYPE");
     const destination = text(data, "Destination");
     const eta = dateOf(data, "VESSEL ETA");
-    const refund = dateOf(data, EDITABLE.refundDate.header);
+    const chequeDate = dateOf(data, EDITABLE.chequeDate.header);
+    const rowDate = dateOf(data, "Date");
+    const chequeNumber = text(data, "CHEQUE NUMBER");
+    const chequeAmount = amount(data);
+    const issued = toIsoDate(chequeDate.value) ?? toIsoDate(rowDate.value);
+    const hasCheque = Boolean(chequeNumber) || chequeAmount !== null;
+    const remindOn = hasCheque && issued ? addDays(issued, REFUND_REMINDER_DAYS) : null;
+    const expiresOn = hasCheque && issued ? addDays(issued, CHEQUE_VALID_DAYS) : null;
     return {
       row: r.rownum,
       blKey: r.blKey,
       bl: r.blKey ? text(data, "BL NUMBER") : "",
       est: text(data, "EST NUMBER"),
-      date: dateOf(data, "Date").value,
+      date: rowDate.value,
       exitNo: text(data, "Exit No"),
       type,
       ...categoryOf(type, destination),
-      chequeNumber: text(data, "CHEQUE NUMBER"),
-      chequeAmount: amount(data),
-      refundDate: refund.value,
-      refundDays: refund.days,
+      chequeNumber,
+      chequeAmount,
+      // chequeDate is only the override; chequeIssued is what the reminder counts from.
+      chequeDate: toIsoDate(chequeDate.value),
+      chequeIssued: hasCheque ? issued : null,
+      // True while no cheque date has been scanned or entered and the register Date stands in.
+      chequeIssuedEstimated: hasCheque && Boolean(issued) && !toIsoDate(chequeDate.value),
+      refundRemindOn: remindOn,
+      refundDays: remindOn ? daysBetween(today, remindOn) : null,
+      chequeExpiresOn: expiresOn,
+      chequeExpiryDays: expiresOn ? daysBetween(today, expiresOn) : null,
       refundStatus: field("refundStatus"),
       agent: text(data, "Agent Name").replace(/\s+/g, " "),
       consignee: text(data, "CONSIGNEE NAME"),
@@ -679,10 +712,10 @@ async function loadShipments(env: Env): Promise<{ shipments: Shipment[]; meta: R
 
 async function listShipments(env: Env) {
   const { shipments, meta, today } = await loadShipments(env);
-  return { today, modifiedAt: meta.modified_at || null, alertDays: ALERT_DAYS, shipments };
+  return { today, modifiedAt: meta.modified_at || null, alertDays: ALERT_DAYS, refundReminderDays: REFUND_REMINDER_DAYS, chequeValidDays: CHEQUE_VALID_DAYS, shipments };
 }
 
-async function updateShipment(env: Env, body: any) {
+async function updateShipment(env: Env, user: User, body: any) {
   const rownum = body?.row;
   const fields = body?.fields;
   if (!Number.isInteger(rownum) || !isObj(fields) || !Object.keys(fields).length) {
@@ -700,7 +733,7 @@ async function updateShipment(env: Env, body: any) {
         if (typeof v !== "number" || !Number.isFinite(v) || v < 0) throw new HttpError(422, "Cheque amount must be a positive number.");
       } else if (spec.kind === "date") {
         v = toIsoDate(v);
-        if (!v) throw new HttpError(422, "Refund date must be a valid date.");
+        if (!v) throw new HttpError(422, "Cheque issue date must be a valid date.");
       } else if (!spec.values!.includes(v)) {
         throw new HttpError(422, `'${name}' must be one of: ${spec.values!.join(", ")}.`);
       }
@@ -728,6 +761,7 @@ async function updateShipment(env: Env, body: any) {
     const inBl = scopes.has("bl") && sameBl(r);
     if (!inRow && !inBl) continue;
     const data = JSON.parse(r.data);
+    const before = { ...data };
     for (const [name, value] of Object.entries(fields)) {
       const spec = EDITABLE[name];
       if (spec.scope === "row" && !inRow) continue;
@@ -737,6 +771,10 @@ async function updateShipment(env: Env, body: any) {
       else data[header] = v;
     }
     stmts.push(saveRowStmt(env, r.rownum, data, blHeader));
+    const changed = diffFields(before, data);
+    if (Object.keys(changed).length) {
+      stmts.push(auditStmt(env, user, "row.update", r.rownum, `Updated ${Object.keys(changed).join(", ")} on row ${r.rownum}`, changed));
+    }
     rowsUpdated.push(r.rownum);
   }
   stmts.push(metaSet(env, "modified_at", new Date().toISOString()));
@@ -749,8 +787,9 @@ async function updateShipment(env: Env, body: any) {
 /* ------------------------------------------------------------------ */
 
 // Arrival: request payment once a BL's vessel ETA is within ALERT_DAYS (until marked received).
-// Refund: chase the cheque refund once its due date is within ALERT_DAYS (until marked received).
-async function notifications(env: Env) {
+// Refund: chase the cheque refund from REFUND_REMINDER_DAYS after issue (until marked received).
+// The issue date is the scanned or entered CHEQUE DATE, or the register Date until there is one.
+async function openNotifications(env: Env) {
   const { shipments, today } = await loadShipments(env);
 
   const arrivals = new Map<string, any>();
@@ -778,7 +817,7 @@ async function notifications(env: Env) {
   }
 
   const refunds = shipments
-    .filter((s) => s.refundDays !== null && s.refundDays <= ALERT_DAYS && s.refundStatus !== RECEIVED)
+    .filter((s) => s.refundDays !== null && s.refundDays <= 0 && s.refundStatus !== RECEIVED)
     .map((s) => ({
       id: `refund:${s.row}`,
       kind: "refund",
@@ -789,42 +828,75 @@ async function notifications(env: Env) {
       chequeAmount: s.chequeAmount,
       consignee: s.consignee,
       agent: s.agent,
-      date: s.refundDate,
+      issued: s.chequeIssued,
+      issuedEstimated: s.chequeIssuedEstimated,
+      date: s.refundRemindOn,
       days: s.refundDays,
+      expires: s.chequeExpiresOn,
+      expiryDays: s.chequeExpiryDays,
     }));
 
-  const items = [...[...arrivals.entries()].filter(([key]) => !paid.has(key)).map(([, a]) => a), ...refunds].sort(
-    (a, b) => a.days - b.days
-  );
-  return { today, thresholdDays: ALERT_DAYS, items };
+  // Arrivals soonest first; refunds by how soon the cheque expires.
+  const shipping = [...arrivals.entries()].filter(([key]) => !paid.has(key)).map(([, a]) => a).sort((a, b) => a.days - b.days);
+  refunds.sort((a, b) => a.expiryDays - b.expiryDays);
+  const items = [...shipping, ...refunds];
+  return { today, shipments, items };
 }
 
-async function deleteRegisterRows(env: Env, body: any) {
-  const existing: number[] = ((await env.DB.prepare("SELECT rownum FROM rows").all()).results || []).map((r: any) => r.rownum);
-  let targets: number[] = [];
+// Rows are moved to deleted_rows rather than erased, so an admin can restore them.
+async function deleteRegisterRows(env: Env, user: User, body: any) {
+  const rows = await loadRows(env);
+  let targets: RowRec[] = [];
 
   if (Array.isArray(body?.rows)) {
     const wanted = body.rows;
     if (!wanted.length || wanted.length > 500 || !wanted.every((n: any) => Number.isInteger(n))) {
       throw new HttpError(422, "'rows' must be a list of 1 to 500 row numbers.");
     }
-    const have = new Set(existing);
-    targets = [...new Set<number>(wanted)].filter((n) => have.has(n));
+    const set = new Set<number>(wanted);
+    targets = rows.filter((r) => set.has(r.rownum));
   } else if (typeof body?.bl === "string" && body.bl.trim() && body.bl.length <= 200) {
     const wanted = blTokens(body.bl);
-    const rows = await loadRows(env);
-    targets = rows.filter((r) => [...keyTokens(r.blKey)].some((t) => wanted.has(t))).map((r) => r.rownum);
+    targets = rows.filter((r) => [...keyTokens(r.blKey)].some((t) => wanted.has(t)));
   } else {
     throw new HttpError(422, "Send either 'rows' or 'bl'.");
   }
 
   if (!targets.length) throw new HttpError(404, "Nothing to delete: the row or BL is no longer in the register.");
 
+  const now = new Date().toISOString();
+  const stmts: any[] = [];
+  for (const r of targets) {
+    stmts.push(
+      env.DB.prepare("INSERT OR REPLACE INTO deleted_rows(rownum, bl_key, data, deleted_at, deleted_by) VALUES (?, ?, ?, ?, ?)").bind(r.rownum, r.blKey, r.data, now, user.username),
+      env.DB.prepare("DELETE FROM rows WHERE rownum = ?").bind(r.rownum),
+      auditStmt(env, user, "row.delete", r.rownum, `Deleted row ${r.rownum} (${rowLabel(JSON.parse(r.data))})`)
+    );
+  }
+  stmts.push(metaSet(env, "modified_at", now));
+  await env.DB.batch(stmts);
+  return { success: true, deleted: targets.length, rowsDeleted: targets.map((r) => r.rownum) };
+}
+
+async function listDeletedRows(env: Env) {
+  const { results } = await env.DB.prepare("SELECT rownum, data, deleted_at, deleted_by FROM deleted_rows ORDER BY deleted_at DESC LIMIT 500").all();
+  return {
+    rows: (results || []).map((r: any) => ({ row: r.rownum, label: rowLabel(JSON.parse(r.data)), deletedAt: r.deleted_at, deletedBy: r.deleted_by })),
+  };
+}
+
+async function restoreRow(env: Env, user: User, body: any) {
+  const rownum = body?.row;
+  if (!Number.isInteger(rownum)) throw new HttpError(422, "Send the 'row' to restore.");
+  const deleted: any = await env.DB.prepare("SELECT rownum, bl_key, data FROM deleted_rows WHERE rownum = ?").bind(rownum).first();
+  if (!deleted) throw new HttpError(404, `Row ${rownum} is not in the deleted rows.`);
   await env.DB.batch([
-    ...targets.map((n) => env.DB.prepare("DELETE FROM rows WHERE rownum = ?").bind(n)),
+    env.DB.prepare("INSERT INTO rows(rownum, bl_key, data) VALUES (?, ?, ?)").bind(rownum, deleted.bl_key, deleted.data),
+    env.DB.prepare("DELETE FROM deleted_rows WHERE rownum = ?").bind(rownum),
+    auditStmt(env, user, "row.restore", rownum, `Restored row ${rownum} (${rowLabel(JSON.parse(deleted.data))})`),
     metaSet(env, "modified_at", new Date().toISOString()),
   ]);
-  return { success: true, deleted: targets.length, rowsDeleted: targets };
+  return { success: true, row: rownum };
 }
 
 /* ------------------------------------------------------------------ */
@@ -942,8 +1014,959 @@ async function downloadExcel(env: Env, format: string): Promise<Response> {
 }
 
 /* ------------------------------------------------------------------ */
+/* Scanned documents                                                   */
+/* ------------------------------------------------------------------ */
+
+const SCAN_MAX_BYTES = 20 * 1024 * 1024;
+// "1-1-55-7-26-05098 " and "1-1-55-7-26-5098" are the same Exit No.
+const exitKey = (value: any) =>
+  String(value ?? "").toUpperCase().replace(/\s+/g, "").split("-").map((part) => part.replace(/^0+(?=\d)/, "")).join("-");
+
+// ISO 6346 container numbers in a cell, however they are separated ("A, B", "A/B", "A//B").
+const containerSet = (value: any) => new Set<string>(String(value ?? "").toUpperCase().replace(/\s+/g, "").match(/[A-Z]{4}\d{7}/g) || []);
+
+const isBlankCell = (value: any) => {
+  const text = cleanText(value);
+  return !text || PLACEHOLDER.test(text);
+};
+
+// Columns that describe the voyage. One booking's containers often travel on several exits, so a
+// scanned exit takes these from a register row with the same containers when it has none itself.
+const SHIPPING_COLUMNS = ["BL NUMBER", "Shipping Line", "VESSEL ETD", "VESSEL ETA"];
+// Containers are reused for later bookings, so only rows dated this close to the scan are linked.
+const CONTAINER_LINK_DAYS = 60;
+
+type ScanMatch = {
+  target: { rownum: number; data: any; how: "exit" | "container" } | null;
+  linked: { rownum: number; exitNo: string; shared: string[]; values: Record<string, any> } | null;
+};
+
+// Which register row a scanned document belongs to:
+//   1. the row with the same Exit No;
+//   2. otherwise a row with no Exit No yet that holds the same containers (e.g. added by a BL sync);
+//   3. otherwise a new row.
+// Separately, a nearby row with the same containers and a BL lends its BL, line, ETD and ETA to
+// any of those the target is missing, so the exit is tracked and reminded with its voyage.
+function matchScan(rows: RowRec[], headers: string[], exitNo: string, containers: any, date: any): ScanMatch {
+  const hm = headerMapOf(headers);
+  const get = (data: any, column: string) => data[hm.get(column.toLowerCase()) ?? column];
+  const parsed = rows.map((r) => ({ rownum: r.rownum, data: JSON.parse(r.data) }));
+  const wantedExit = exitKey(exitNo);
+  const wanted = containerSet(containers);
+  const scanDate = toIsoDate(cleanText(date));
+
+  let target: ScanMatch["target"] = null;
+  const byExit = wantedExit ? parsed.find((r) => exitKey(get(r.data, "Exit No")) === wantedExit) : undefined;
+  if (byExit) target = { ...byExit, how: "exit" };
+
+  const near = (data: any) => {
+    // Rows added by a BL sync have no Date; their sailing date stands in.
+    const d = toIsoDate(cleanText(get(data, "Date"))) ?? toIsoDate(cleanText(get(data, "VESSEL ETD")));
+    return !scanDate || !d || Math.abs(daysBetween(scanDate, d)) <= CONTAINER_LINK_DAYS;
+  };
+  const candidates = wanted.size
+    ? parsed
+        .filter((r) => r.rownum !== target?.rownum && near(r.data))
+        .map((r) => ({ r, shared: [...containerSet(get(r.data, "Container No"))].filter((c) => wanted.has(c)) }))
+        .filter((c) => c.shared.length)
+        .sort((a, b) => b.shared.length - a.shared.length || b.r.rownum - a.r.rownum)
+    : [];
+
+  if (!target) {
+    const unclaimed = candidates.find((c) => isBlankCell(get(c.r.data, "Exit No")));
+    if (unclaimed) target = { ...unclaimed.r, how: "container" };
+  }
+
+  let linked: ScanMatch["linked"] = null;
+  const source = candidates.find((c) => c.r.rownum !== target?.rownum && !isBlankCell(get(c.r.data, "BL NUMBER")));
+  if (source) {
+    const values: Record<string, any> = {};
+    for (const column of SHIPPING_COLUMNS) {
+      const value = get(source.r.data, column);
+      if (!isBlankCell(value) && (!target || isBlankCell(get(target.data, column)))) values[column] = value;
+    }
+    if (Object.keys(values).length) {
+      linked = { rownum: source.r.rownum, exitNo: cleanText(get(source.r.data, "Exit No")), shared: source.shared, values };
+    }
+  }
+  return { target, linked };
+}
+
+// Runs OCR on the scanner service and reports any register row the document already has.
+// Nothing is written here: the person reviews the values first.
+async function scanDocument(request: Request, env: Env, user: User) {
+  const scannerUrl = (env.SCANNER_URL || "").trim().replace(/\/+$/, "");
+  const scannerKey = (env.SCANNER_API_KEY || "").trim();
+  if (!scannerUrl || !scannerKey) throw new HttpError(503, "Document scanning is not set up yet (SCANNER_URL and SCANNER_API_KEY).");
+
+  // The upload is streamed through untouched: parsing it here would cost Worker CPU time, which the
+  // free plan caps at 10 ms. The scanner checks the file name, type and size itself.
+  const contentType = request.headers.get("content-type") || "";
+  if (!contentType.toLowerCase().startsWith("multipart/form-data") || !request.body) throw new HttpError(422, "Choose a file to scan.");
+  const length = Number(request.headers.get("content-length") || 0);
+  if (length > SCAN_MAX_BYTES + 64 * 1024) throw new HttpError(413, "The file is larger than 20 MB.");
+
+  let response: Response;
+  try {
+    response = await fetch(`${scannerUrl}/scan`, { method: "POST", headers: { "x-scanner-key": scannerKey, "content-type": contentType }, body: request.body });
+  } catch {
+    throw new HttpError(503, "The scanning service is not reachable. Try again shortly.");
+  }
+  const payload: any = await response.json().catch(() => null);
+  if (!response.ok || !payload) {
+    // A rejected key is our configuration problem, not something the person can fix.
+    const usable = response.status >= 400 && response.status < 500 && response.status !== 401;
+    throw new HttpError(usable ? response.status : 502, (usable && payload?.detail) || "The scanning service could not process this file.");
+  }
+
+  const { headers } = await loadHeaders(env);
+  const fields = payload.register || {};
+  const { target, linked } = matchScan(await loadRows(env), headers, cleanText(fields["Exit No"]?.value), fields["Container No"]?.value, fields["Date"]?.value);
+  const documentId = await recordDocument(env, user, payload, cleanText(fields["Exit No"]?.value));
+  return { filename: payload.filename, pages: payload.pages, text: payload.text, tables: payload.tables, fields, existing: target, linked, documentId };
+}
+
+// Adds the reviewed values to the row the document belongs to (see matchScan), or starts a new
+// row. Only the columns sent are written, so anything the person left unticked keeps its current
+// value; the voyage columns of a linked row only fill blanks, and only when the person kept them.
+async function saveScan(env: Env, user: User, body: any) {
+  const values = body?.values;
+  const exitNo = typeof body?.exitNo === "string" ? body.exitNo.trim() : "";
+  if (!exitNo || exitNo.length > 80) throw new HttpError(422, "An Exit No is required to save to the register.");
+  if (!isObj(values)) throw new HttpError(422, "'values' must be an object.");
+  const updates = await coerceRegisterValues(env, values, false);
+
+  const { headers } = await loadHeaders(env);
+  const hm = headerMapOf(headers);
+  const blHeader = hm.get("bl number");
+  const named = (column: string) => hm.get(column.toLowerCase()) ?? column;
+  const { target: existing, linked } = matchScan(await loadRows(env), headers, exitNo, body?.containers, body?.date);
+
+  // The review screen showed which row this goes to; if the register has moved on, ask again.
+  const expected = Number.isInteger(body?.expectRow) ? body.expectRow : null;
+  if ((existing?.rownum ?? null) !== expected) {
+    throw new HttpError(409, "The register changed since this document was scanned. Scan it again to review the current row.");
+  }
+  const copying = Boolean(linked) && body?.copyFrom === linked!.rownum;
+  if (copying) for (const [column, value] of Object.entries(linked!.values)) if (!(column in updates)) updates[column] = value;
+  const source = copying ? ` (voyage from row ${linked!.rownum})` : "";
+
+  const stmts: any[] = [];
+  let rownum: number;
+  if (existing) {
+    rownum = existing.rownum;
+    const before = { ...existing.data };
+    if (existing.how === "container") existing.data[named("Exit No")] = exitNo;
+    for (const [column, value] of Object.entries(updates)) existing.data[named(column)] = value;
+    stmts.push(saveRowStmt(env, rownum, existing.data, blHeader));
+    stmts.push(auditStmt(env, user, "row.update", rownum, `Updated row ${rownum} from a scanned document${source}`, diffFields(before, existing.data)));
+  } else {
+    rownum = await nextRownum(env);
+    const data: Record<string, any> = { [named("Exit No")]: exitNo };
+    for (const [column, value] of Object.entries(updates)) data[named(column)] = value;
+    stmts.push(
+      env.DB.prepare("INSERT INTO rows(rownum, bl_key, data) VALUES (?, ?, ?)").bind(rownum, blHeader ? blKeyOf(data[blHeader]) : "", JSON.stringify(data)),
+      auditStmt(env, user, "row.create", rownum, `Added row ${rownum} from a scanned document${source}`, diffFields({}, data))
+    );
+  }
+  if (typeof body?.documentId === "string" && /^[0-9a-f]{64}$/.test(body.documentId)) {
+    stmts.push(env.DB.prepare("UPDATE documents SET rownum = ?, exit_no = ? WHERE id = ?").bind(rownum, exitNo, body.documentId));
+  }
+  stmts.push(metaSet(env, "modified_at", new Date().toISOString()));
+  await env.DB.batch(stmts);
+  return { success: true, action: existing ? "updated" : "created", row: rownum, fieldsUpdated: Object.keys(updates) };
+}
+
+/* ------------------------------------------------------------------ */
+/* Register entries: add and edit                                      */
+/* ------------------------------------------------------------------ */
+
+const ENTRY_TEXT_COLUMNS = ["Exit No", "TYPE", "CONSIGNEE NAME", "Container No", "point of loading", "Destination", "Agent Name", "Shipping Line", "BL NUMBER"];
+const ENTRY_ID_COLUMNS = ["EST NUMBER", "CHEQUE NUMBER"];
+const ENTRY_DATE_COLUMNS = ["Date", "VESSEL ETD", "VESSEL ETA", "CHEQUE DATE"];
+const ENTRY_NUMBER_COLUMNS = ["NO. OF CONTAINERS", "CHEQUE AMOUNT"];
+
+// Validates columns and converts them to the types the register stores. With allowClear,
+// a blank value becomes null, which removes the cell.
+async function coerceRegisterValues(env: Env, values: Record<string, any>, allowClear: boolean): Promise<Record<string, any>> {
+  const out: Record<string, any> = {};
+  for (const [column, raw] of Object.entries(values)) {
+    const value = String(raw ?? "").trim();
+    const known = [ENTRY_TEXT_COLUMNS, ENTRY_ID_COLUMNS, ENTRY_DATE_COLUMNS, ENTRY_NUMBER_COLUMNS].some((list) => list.includes(column));
+    if (!known) throw new HttpError(422, `Unknown column '${column}'.`);
+    if (!value) {
+      if (!allowClear) throw new HttpError(422, `'${column}' cannot be blank.`);
+      out[column] = null;
+    } else if (value.length > 2000) {
+      throw new HttpError(422, `'${column}' is too long.`);
+    } else if (ENTRY_DATE_COLUMNS.includes(column)) {
+      out[column] = toIsoDate(value);
+      if (!out[column]) throw new HttpError(422, `'${column}' must be a valid date.`);
+    } else if (ENTRY_NUMBER_COLUMNS.includes(column)) {
+      out[column] = Number(value.replace(/,/g, ""));
+      if (!Number.isFinite(out[column]) || out[column] < 0) throw new HttpError(422, `'${column}' must be a number.`);
+    } else if (ENTRY_ID_COLUMNS.includes(column)) {
+      // Plain numbers are stored as numbers (004598 -> 4598); references like "4598/4599" stay as text.
+      out[column] = /^\d{1,15}$/.test(value) ? Number(value) : value;
+    } else {
+      out[column] = value;
+    }
+  }
+  if (typeof out["Agent Name"] === "string") out["Agent Name"] = await masterAgentName(env, out["Agent Name"]);
+  return out;
+}
+
+const duplicateKey = (value: any) => {
+  const text = cleanText(value).toUpperCase();
+  return PLACEHOLDER.test(text) ? "" : text;
+};
+
+// Register rows sharing this entry's Exit No or cheque number. One BL legitimately spans many
+// rows, so the BL is not compared. Existing data has some repeats too, so this asks rather than blocks.
+function findDuplicates(rows: RowRec[], hm: Map<string, string>, values: Record<string, any>, ignoreRow?: number) {
+  const checks = ["Exit No", "CHEQUE NUMBER"]
+    .map((column) => ({ column, header: hm.get(column.toLowerCase()) ?? column, key: duplicateKey(values[column]) }))
+    .filter((check) => check.key);
+  const out: any[] = [];
+  if (!checks.length) return out;
+  for (const r of rows) {
+    if (r.rownum === ignoreRow) continue;
+    const data = JSON.parse(r.data);
+    const matched = checks.filter((check) => duplicateKey(data[check.header]) === check.key).map((check) => check.column);
+    if (matched.length) out.push({ row: r.rownum, label: rowLabel(data), matched });
+  }
+  return out;
+}
+
+function rejectDuplicates(duplicates: any[], allowed: boolean) {
+  if (duplicates.length && !allowed) {
+    throw new HttpError(409, "This looks like a duplicate of an existing register entry.", { duplicates });
+  }
+}
+
+async function createEntry(env: Env, user: User, body: any) {
+  if (!isObj(body?.values)) throw new HttpError(422, "'values' must be an object.");
+  const values = await coerceRegisterValues(env, body.values, true);
+  const filled = Object.fromEntries(Object.entries(values).filter(([, v]) => v !== null));
+  if (!filled["Exit No"] && !filled["BL NUMBER"]) throw new HttpError(422, "Enter an Exit No or a BL number to identify this entry.");
+
+  const { headers } = await loadHeaders(env);
+  const hm = headerMapOf(headers);
+  const blHeader = hm.get("bl number");
+  rejectDuplicates(findDuplicates(await loadRows(env), hm, filled), body.allowDuplicate === true);
+
+  const data: Record<string, any> = {};
+  for (const [column, value] of Object.entries(filled)) data[hm.get(column.toLowerCase()) ?? column] = value;
+  const rownum = await nextRownum(env);
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO rows(rownum, bl_key, data) VALUES (?, ?, ?)").bind(rownum, blHeader ? blKeyOf(data[blHeader]) : "", JSON.stringify(data)),
+    auditStmt(env, user, "row.create", rownum, `Added row ${rownum} (${rowLabel(data)})`, diffFields({}, data)),
+    metaSet(env, "modified_at", new Date().toISOString()),
+  ]);
+  return { success: true, row: rownum };
+}
+
+async function getEntry(env: Env, rownum: number) {
+  const row: any = await env.DB.prepare("SELECT data FROM rows WHERE rownum = ?").bind(rownum).first();
+  if (!row) throw new HttpError(404, `Row ${rownum} is no longer in the register.`);
+  const { headers } = await loadHeaders(env);
+  const hm = headerMapOf(headers);
+  const data = JSON.parse(row.data);
+  const values: Record<string, any> = {};
+  for (const list of [ENTRY_TEXT_COLUMNS, ENTRY_ID_COLUMNS, ENTRY_DATE_COLUMNS, ENTRY_NUMBER_COLUMNS]) {
+    for (const column of list) values[column] = data[hm.get(column.toLowerCase()) ?? column] ?? null;
+  }
+  return { row: rownum, values };
+}
+
+const comparable = (column: string, value: any) => {
+  const text = cleanText(value);
+  return ENTRY_DATE_COLUMNS.includes(column) ? toIsoDate(text) ?? text : text;
+};
+
+// Writes only the changed columns. `original` holds what the person's form started from, so
+// a value someone else has changed in the meantime is reported rather than overwritten.
+async function updateEntry(env: Env, user: User, body: any) {
+  const rownum = body?.row;
+  if (!Number.isInteger(rownum) || !isObj(body?.values) || !Object.keys(body.values).length) {
+    throw new HttpError(422, "Send a 'row' number and the 'values' to change.");
+  }
+  const values = await coerceRegisterValues(env, body.values, true);
+
+  const { headers } = await loadHeaders(env);
+  const hm = headerMapOf(headers);
+  const blHeader = hm.get("bl number");
+  const rows = await loadRows(env);
+  const target = rows.find((r) => r.rownum === rownum);
+  if (!target) throw new HttpError(404, `Row ${rownum} is no longer in the register.`);
+  const before = JSON.parse(target.data);
+  const header = (column: string) => hm.get(column.toLowerCase()) ?? column;
+
+  if (isObj(body.original)) {
+    const conflicts = Object.keys(values).filter(
+      (column) => column in body.original && comparable(column, body.original[column]) !== comparable(column, before[header(column)])
+    );
+    if (conflicts.length) {
+      throw new HttpError(409, `Someone else changed ${conflicts.join(", ")} while you were editing. Reopen the entry to see the latest values.`, { conflicts });
+    }
+  }
+
+  const checked = Object.fromEntries(["Exit No", "CHEQUE NUMBER"].filter((c) => c in values).map((c) => [c, values[c]]));
+  rejectDuplicates(findDuplicates(rows, hm, checked, rownum), body.allowDuplicate === true);
+
+  const data = { ...before };
+  for (const [column, value] of Object.entries(values)) {
+    if (value === null) delete data[header(column)];
+    else data[header(column)] = value;
+  }
+  const changes = diffFields(before, data);
+  if (!Object.keys(changes).length) return { success: true, row: rownum, fieldsUpdated: [] };
+  await env.DB.batch([
+    saveRowStmt(env, rownum, data, blHeader),
+    auditStmt(env, user, "row.update", rownum, `Edited ${Object.keys(changes).join(", ")} on row ${rownum}`, changes),
+    metaSet(env, "modified_at", new Date().toISOString()),
+  ]);
+  return { success: true, row: rownum, fieldsUpdated: Object.keys(changes) };
+}
+
+async function nextRownum(env: Env): Promise<number> {
+  // Deleted rows keep their numbers so they can be restored to the same place.
+  const top: any = await env.DB.prepare("SELECT MAX(n) AS n FROM (SELECT rownum AS n FROM rows UNION ALL SELECT rownum FROM deleted_rows)").first();
+  return Math.max(2, Number(top?.n || 0) + 1);
+}
+
+function rowLabel(data: any): string {
+  const find = (name: string) => {
+    const key = Object.keys(data).find((k) => k.trim().toLowerCase() === name);
+    return key ? cleanText(data[key]) : "";
+  };
+  const useful = (v: string) => (v && !PLACEHOLDER.test(v) ? v : "");
+  const exit = useful(find("exit no"));
+  const bl = useful(find("bl number"));
+  const consignee = useful(find("consignee name"));
+  return [exit && `Exit ${exit}`, bl && `BL ${bl}`, consignee].filter(Boolean).join(" · ") || "no reference";
+}
+
+/* ------------------------------------------------------------------ */
+/* Audit trail                                                         */
+/* ------------------------------------------------------------------ */
+
+function diffFields(before: Record<string, any>, after: Record<string, any>) {
+  const changes: Record<string, { from: any; to: any }> = {};
+  for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    const from = before[key] ?? null;
+    const to = after[key] ?? null;
+    if (String(from) !== String(to)) changes[key] = { from, to };
+  }
+  return changes;
+}
+
+// Returned as a statement so it commits in the same batch as the change it records.
+function auditStmt(env: Env, user: User, action: string, entityId: string | number, summary: string, changes?: Record<string, unknown>) {
+  return env.DB.prepare("INSERT INTO audit_log(at, username, action, entity_id, summary, changes) VALUES (?, ?, ?, ?, ?, ?)").bind(
+    new Date().toISOString(),
+    user.username,
+    action,
+    String(entityId),
+    summary,
+    changes && Object.keys(changes).length ? JSON.stringify(changes) : null
+  );
+}
+
+async function listAudit(env: Env, url: URL) {
+  const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 100, 1), 500);
+  const offset = Math.max(Number(url.searchParams.get("offset")) || 0, 0);
+  const query = (url.searchParams.get("q") || "").trim().slice(0, 100);
+  const pattern = `%${query.replace(/[\\%_]/g, "\\$&")}%`;
+  const { results } = await env.DB.prepare(
+    `SELECT id, at, username, action, entity_id, summary, changes FROM audit_log
+     WHERE ?1 = '' OR username LIKE ?2 ESCAPE '\\' OR summary LIKE ?2 ESCAPE '\\' OR action LIKE ?2 ESCAPE '\\' OR changes LIKE ?2 ESCAPE '\\'
+     ORDER BY id DESC LIMIT ?3 OFFSET ?4`
+  ).bind(query, pattern, limit + 1, offset).all();
+  const rows = results || [];
+  return {
+    hasMore: rows.length > limit,
+    entries: rows.slice(0, limit).map((r: any) => ({
+      id: r.id,
+      at: r.at,
+      username: r.username,
+      action: r.action,
+      entityId: r.entity_id,
+      summary: r.summary,
+      changes: r.changes ? JSON.parse(r.changes) : null,
+    })),
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Sign-in, sessions and roles                                         */
+/* ------------------------------------------------------------------ */
+
+type User = { id: number; username: string; displayName: string; role: "admin" | "user"; mustChange: boolean };
+
+const SESSION_COOKIE = "kenzol_session";
+const SESSION_DAYS = 7;
+// 100,000 is the most Workers allows, but it takes more CPU than the free plan's 10 ms per request.
+// PASSWORD_ITERATIONS in wrangler.jsonc lowers it there; raising it again strengthens each stored
+// password the next time that person signs in.
+const MAX_PBKDF2_ITERATIONS = 100000;
+let PBKDF2_ITERATIONS = MAX_PBKDF2_ITERATIONS;
+function configurePasswordCost(env: Env) {
+  const wanted = Math.floor(Number(env.PASSWORD_ITERATIONS));
+  PBKDF2_ITERATIONS = wanted >= 5000 && wanted <= MAX_PBKDF2_ITERATIONS ? wanted : MAX_PBKDF2_ITERATIONS;
+}
+const MIN_PASSWORD = 10;
+const MAX_FAILURES = 5;
+const FAILURE_WINDOW_MS = 15 * 60 * 1000;
+const BOOTSTRAP_USERNAME = "admin";
+
+const toHex = (bytes: ArrayBuffer | Uint8Array) => [...new Uint8Array(bytes as ArrayBuffer)].map((b) => b.toString(16).padStart(2, "0")).join("");
+const fromHex = (hex: string) => Uint8Array.from(hex.match(/../g) || [], (h) => parseInt(h, 16));
+
+async function pbkdf2(password: string, salt: Uint8Array, iterations: number): Promise<string> {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
+  return toHex(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: salt as any, iterations }, key, 256));
+}
+
+async function hashPassword(password: string): Promise<string> {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  return `pbkdf2$${PBKDF2_ITERATIONS}$${toHex(salt)}$${await pbkdf2(password, salt, PBKDF2_ITERATIONS)}`;
+}
+
+function sameText(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+async function verifyPassword(password: string, stored: string): Promise<boolean> {
+  const [, iterations, salt, hash] = stored.split("$");
+  return sameText(await pbkdf2(password, fromHex(salt), Number(iterations)), hash);
+}
+
+const sha256 = async (text: string) => toHex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
+
+function checkNewPassword(password: any) {
+  if (typeof password !== "string" || password.length < MIN_PASSWORD || password.length > 200) {
+    throw new HttpError(422, `Passwords must be at least ${MIN_PASSWORD} characters.`);
+  }
+}
+
+function cookieHeader(url: URL, value: string, maxAge: number): string {
+  const secure = url.protocol === "https:" ? " Secure;" : "";
+  return `${SESSION_COOKIE}=${value}; Path=/; HttpOnly;${secure} SameSite=Strict; Max-Age=${maxAge}`;
+}
+
+function sessionToken(request: Request): string {
+  const match = (request.headers.get("cookie") || "").match(new RegExp(`(?:^|;\\s*)${SESSION_COOKIE}=([a-f0-9]+)`));
+  return match ? match[1] : "";
+}
+
+async function currentUser(env: Env, request: Request): Promise<User | null> {
+  const token = sessionToken(request);
+  if (!token) return null;
+  const row: any = await env.DB.prepare(
+    `SELECT u.id, u.username, u.display_name, u.role, u.must_change FROM sessions s JOIN users u ON u.id = s.user_id
+     WHERE s.token_hash = ? AND s.expires_at > ? AND u.active = 1`
+  ).bind(await sha256(token), new Date().toISOString()).first();
+  return row ? { id: row.id, username: row.username, displayName: row.display_name, role: row.role, mustChange: Boolean(row.must_change) } : null;
+}
+
+const publicUser = (user: User) => ({ id: user.id, username: user.username, displayName: user.displayName, role: user.role, mustChange: user.mustChange });
+
+// The first admin comes from a secret, so nobody can claim the account by reaching the site first.
+async function bootstrapAdmin(env: Env, username: string, password: string): Promise<any> {
+  const secret = (env.BOOTSTRAP_ADMIN_PASSWORD || "").trim();
+  if (secret.length < MIN_PASSWORD || username.toLowerCase() !== BOOTSTRAP_USERNAME || !sameText(password, secret)) return null;
+  const count: any = await env.DB.prepare("SELECT COUNT(*) AS n FROM users").first();
+  if (count.n > 0) return null;
+  await env.DB.prepare("INSERT INTO users(username, display_name, password_hash, role, active, must_change, created_at) VALUES (?, ?, ?, 'admin', 1, 1, ?)")
+    .bind(BOOTSTRAP_USERNAME, "Administrator", await hashPassword(password), new Date().toISOString())
+    .run();
+  return env.DB.prepare("SELECT * FROM users WHERE username = ?").bind(BOOTSTRAP_USERNAME).first();
+}
+
+async function login(env: Env, request: Request, url: URL) {
+  const body = await readJson(request);
+  const username = typeof body?.username === "string" ? body.username.trim().slice(0, 80) : "";
+  const password = typeof body?.password === "string" ? body.password.slice(0, 200) : "";
+  if (!username || !password) throw new HttpError(422, "Enter your username and password.");
+
+  const key = `${username.toLowerCase()}|${request.headers.get("cf-connecting-ip") || "local"}`;
+  const now = Date.now();
+  const failure: any = await env.DB.prepare("SELECT count, first_at FROM login_failures WHERE key = ?").bind(key).first();
+  const inWindow = failure && now - Date.parse(failure.first_at) < FAILURE_WINDOW_MS;
+  if (inWindow && failure.count >= MAX_FAILURES) throw new HttpError(429, "Too many failed attempts. Try again in 15 minutes.");
+
+  let row: any = await env.DB.prepare("SELECT * FROM users WHERE username = ?").bind(username).first();
+  let valid = row ? await verifyPassword(password, row.password_hash) : false;
+  if (!row) {
+    row = await bootstrapAdmin(env, username, password);
+    valid = Boolean(row);
+    // Same work as a real check, so response time does not reveal which usernames exist.
+    if (!row) await pbkdf2(password, new Uint8Array(16), PBKDF2_ITERATIONS);
+  }
+
+  if (!row || !valid || !row.active) {
+    const count = inWindow ? failure.count + 1 : 1;
+    const firstAt = inWindow ? failure.first_at : new Date(now).toISOString();
+    await env.DB.prepare("INSERT OR REPLACE INTO login_failures(key, count, first_at) VALUES (?, ?, ?)").bind(key, count, firstAt).run();
+    throw new HttpError(401, "Incorrect username or password.");
+  }
+
+  const token = toHex(crypto.getRandomValues(new Uint8Array(32)));
+  const user: User = { id: row.id, username: row.username, displayName: row.display_name, role: row.role, mustChange: Boolean(row.must_change) };
+  // A password stored at a lower cost than the current setting is re-hashed now that we have it.
+  const storedCost = Number(String(row.password_hash).split("$")[1]);
+  const rehash = storedCost < PBKDF2_ITERATIONS ? [env.DB.prepare("UPDATE users SET password_hash = ? WHERE id = ?").bind(await hashPassword(password), row.id)] : [];
+  await env.DB.batch([
+    ...rehash,
+    env.DB.prepare("DELETE FROM login_failures WHERE key = ?").bind(key),
+    env.DB.prepare("DELETE FROM sessions WHERE expires_at <= ?").bind(new Date(now).toISOString()),
+    env.DB.prepare("INSERT INTO sessions(token_hash, user_id, expires_at) VALUES (?, ?, ?)").bind(await sha256(token), row.id, new Date(now + SESSION_DAYS * 86400000).toISOString()),
+    auditStmt(env, user, "auth.login", row.id, `${row.username} signed in`),
+  ]);
+  return json({ user: publicUser(user) }, 200, { "set-cookie": cookieHeader(url, token, SESSION_DAYS * 86400) });
+}
+
+async function logout(env: Env, request: Request, url: URL) {
+  const token = sessionToken(request);
+  if (token) await env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(await sha256(token)).run();
+  return json({ success: true }, 200, { "set-cookie": cookieHeader(url, "", 0) });
+}
+
+async function changePassword(env: Env, request: Request, user: User, body: any) {
+  checkNewPassword(body?.newPassword);
+  const row: any = await env.DB.prepare("SELECT password_hash FROM users WHERE id = ?").bind(user.id).first();
+  if (typeof body?.currentPassword !== "string" || !(await verifyPassword(body.currentPassword, row.password_hash))) {
+    throw new HttpError(422, "Your current password is not correct.");
+  }
+  if (body.newPassword === body.currentPassword) throw new HttpError(422, "Choose a password different from the current one.");
+  await env.DB.batch([
+    env.DB.prepare("UPDATE users SET password_hash = ?, must_change = 0 WHERE id = ?").bind(await hashPassword(body.newPassword), user.id),
+    // Any other device signed in with the old password is signed out.
+    env.DB.prepare("DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?").bind(user.id, await sha256(sessionToken(request))),
+    auditStmt(env, user, "user.password", user.id, `${user.username} changed their password`),
+  ]);
+  return { user: publicUser({ ...user, mustChange: false }) };
+}
+
+/* ---------- Users (admin) ---------- */
+
+async function listUsers(env: Env) {
+  const { results } = await env.DB.prepare("SELECT id, username, display_name, role, active, must_change, created_at FROM users ORDER BY username").all();
+  return {
+    users: (results || []).map((u: any) => ({ id: u.id, username: u.username, displayName: u.display_name, role: u.role, active: Boolean(u.active), mustChange: Boolean(u.must_change), createdAt: u.created_at })),
+  };
+}
+
+const checkRole = (role: any) => {
+  if (role !== "admin" && role !== "user") throw new HttpError(422, "Role must be admin or user.");
+};
+
+async function createUser(env: Env, admin: User, body: any) {
+  const username = typeof body?.username === "string" ? body.username.trim() : "";
+  if (!/^[A-Za-z0-9._-]{3,40}$/.test(username)) throw new HttpError(422, "Usernames are 3 to 40 letters, numbers, dots, dashes or underscores.");
+  const displayName = typeof body?.displayName === "string" && body.displayName.trim() ? body.displayName.trim().slice(0, 80) : username;
+  checkRole(body?.role);
+  checkNewPassword(body?.password);
+  const taken = await env.DB.prepare("SELECT id FROM users WHERE username = ?").bind(username).first();
+  if (taken) throw new HttpError(409, `The username '${username}' is already taken.`);
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO users(username, display_name, password_hash, role, active, must_change, created_at) VALUES (?, ?, ?, ?, 1, 1, ?)").bind(username, displayName, await hashPassword(body.password), body.role, new Date().toISOString()),
+    auditStmt(env, admin, "user.create", username, `Created ${body.role === "admin" ? "admin" : "standard"} user ${username}`),
+  ]);
+  return { success: true };
+}
+
+async function updateUser(env: Env, admin: User, body: any) {
+  const id = body?.id;
+  if (!Number.isInteger(id)) throw new HttpError(422, "Send the user 'id'.");
+  const target: any = await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(id).first();
+  if (!target) throw new HttpError(404, "That user no longer exists.");
+
+  const sets: string[] = [];
+  const binds: any[] = [];
+  const said: string[] = [];
+  let revoke = false;
+  if (body.role !== undefined && body.role !== target.role) {
+    checkRole(body.role);
+    sets.push("role = ?");
+    binds.push(body.role);
+    said.push(`role to ${body.role}`);
+  }
+  if (typeof body.active === "boolean" && body.active !== Boolean(target.active)) {
+    sets.push("active = ?");
+    binds.push(body.active ? 1 : 0);
+    said.push(body.active ? "enabled" : "disabled");
+    revoke ||= !body.active;
+  }
+  if (body.password !== undefined) {
+    checkNewPassword(body.password);
+    sets.push("password_hash = ?", "must_change = 1");
+    binds.push(await hashPassword(body.password));
+    said.push("reset password");
+    revoke = true;
+  }
+  if (!sets.length) return { success: true };
+
+  const staysAdmin = (body.role ?? target.role) === "admin" && (body.active ?? Boolean(target.active));
+  if (target.role === "admin" && target.active && !staysAdmin) {
+    const others: any = await env.DB.prepare("SELECT COUNT(*) AS n FROM users WHERE role = 'admin' AND active = 1 AND id <> ?").bind(id).first();
+    if (others.n === 0) throw new HttpError(409, "This is the only active admin. Make someone else an admin first.");
+  }
+
+  const stmts = [
+    env.DB.prepare(`UPDATE users SET ${sets.join(", ")} WHERE id = ?`).bind(...binds, id),
+    auditStmt(env, admin, "user.update", target.username, `Changed ${target.username}: ${said.join(", ")}`),
+  ];
+  if (revoke) stmts.push(env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(id));
+  await env.DB.batch(stmts);
+  return { success: true };
+}
+
+/* ------------------------------------------------------------------ */
+/* Agent Master list                                                   */
+/* ------------------------------------------------------------------ */
+
+const agentKey = (name: string) => name.toUpperCase().replace(/[^A-Z0-9]/g, "");
+const cleanAgent = (name: any) => (typeof name === "string" ? name.trim().replace(/\s+/g, " ").slice(0, 120) : "");
+
+// Fills the list once from the names already in the register, keeping the most used spelling.
+async function seedAgents(env: Env) {
+  const flag: any = await env.DB.prepare("SELECT value FROM meta WHERE key = 'agents_seeded'").first();
+  if (flag) return;
+  const meta = await loadMeta(env);
+  if (!meta.headers) return; // no register yet
+  const header = headerMapOf(JSON.parse(meta.headers)).get("agent name");
+  const spellings = new Map<string, Map<string, number>>();
+  if (header) {
+    for (const r of await loadRows(env)) {
+      const name = cleanAgent(JSON.parse(r.data)[header]);
+      if (!name || PLACEHOLDER.test(name) || !agentKey(name)) continue;
+      const group = spellings.get(agentKey(name)) ?? new Map<string, number>();
+      group.set(name, (group.get(name) || 0) + 1);
+      spellings.set(agentKey(name), group);
+    }
+  }
+  const now = new Date().toISOString();
+  await env.DB.batch([
+    ...[...spellings.entries()].map(([key, group]) =>
+      env.DB.prepare("INSERT OR IGNORE INTO agents(name, name_key, active, created_at) VALUES (?, ?, 1, ?)").bind([...group.entries()].sort((a, b) => b[1] - a[1])[0][0], key, now)
+    ),
+    metaSet(env, "agents_seeded", now),
+  ]);
+}
+
+async function listAgents(env: Env) {
+  await seedAgents(env);
+  const { results } = await env.DB.prepare("SELECT id, name, name_key, active FROM agents ORDER BY name COLLATE NOCASE").all();
+  const meta = await loadMeta(env);
+  const header = meta.headers ? headerMapOf(JSON.parse(meta.headers)).get("agent name") : undefined;
+  const used = new Map<string, number>();
+  if (header) {
+    for (const r of await loadRows(env)) {
+      const key = agentKey(cleanText(JSON.parse(r.data)[header]));
+      if (key) used.set(key, (used.get(key) || 0) + 1);
+    }
+  }
+  return { agents: (results || []).map((a: any) => ({ id: a.id, name: a.name, active: Boolean(a.active), shipments: used.get(a.name_key) || 0 })) };
+}
+
+// The master list's spelling of a name, or an error if it is not an active agent on the list.
+async function masterAgentName(env: Env, value: string): Promise<string> {
+  if (PLACEHOLDER.test(value)) return value;
+  await seedAgents(env);
+  const agent: any = await env.DB.prepare("SELECT name, active FROM agents WHERE name_key = ?").bind(agentKey(value)).first();
+  if (!agent || !agent.active) throw new HttpError(422, `'${value}' is not on the Agent Master list. Choose an agent from the list, or ask an admin to add it.`);
+  return agent.name;
+}
+
+// Near matches ("CAPTAINS" and "CAPTAINS FREIGHT SERVICES LLC") often mean the same agent.
+async function checkAgentName(env: Env, name: string, force: boolean, ignoreId?: number) {
+  const key = agentKey(name);
+  if (!key) throw new HttpError(422, "Enter an agent name.");
+  const { results } = await env.DB.prepare("SELECT id, name, name_key FROM agents").all();
+  const others = (results || []).filter((a: any) => a.id !== ignoreId);
+  const same = others.find((a: any) => a.name_key === key);
+  if (same) throw new HttpError(409, `'${same.name}' is already on the list.`, { existing: same.name });
+  const similar = others.filter((a: any) => a.name_key.includes(key) || key.includes(a.name_key)).map((a: any) => a.name);
+  if (similar.length && !force) throw new HttpError(409, "Similar agents are already on the list.", { similar });
+}
+
+async function addAgent(env: Env, user: User, body: any) {
+  await seedAgents(env);
+  const name = cleanAgent(body?.name);
+  await checkAgentName(env, name, body?.force === true);
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO agents(name, name_key, active, created_at) VALUES (?, ?, 1, ?)").bind(name, agentKey(name), new Date().toISOString()),
+    auditStmt(env, user, "agent.create", name, `Added agent ${name}`),
+  ]);
+  return { success: true };
+}
+
+// Statements that rewrite an agent's name on every register row using any spelling of `fromKey`.
+async function rewriteAgentRows(env: Env, user: User, fromKey: string, toName: string) {
+  const { headers } = await loadHeaders(env);
+  const hm = headerMapOf(headers);
+  const header = hm.get("agent name");
+  if (!header) return { stmts: [] as any[], rows: 0 };
+  const stmts: any[] = [];
+  let count = 0;
+  for (const r of await loadRows(env)) {
+    const data = JSON.parse(r.data);
+    if (agentKey(cleanText(data[header])) !== fromKey || data[header] === toName) continue;
+    const before = { ...data };
+    data[header] = toName;
+    stmts.push(saveRowStmt(env, r.rownum, data, hm.get("bl number")), auditStmt(env, user, "row.update", r.rownum, `Agent renamed on row ${r.rownum}`, diffFields(before, data)));
+    count++;
+  }
+  return { stmts, rows: count };
+}
+
+async function updateAgent(env: Env, user: User, body: any) {
+  const agent: any = await env.DB.prepare("SELECT * FROM agents WHERE id = ?").bind(body?.id ?? null).first();
+  if (!agent) throw new HttpError(404, "That agent is no longer on the list.");
+  const stmts: any[] = [];
+  let rows = 0;
+  if (body.name !== undefined && cleanAgent(body.name) !== agent.name) {
+    const name = cleanAgent(body.name);
+    await checkAgentName(env, name, body.force === true, agent.id);
+    const rewrite = await rewriteAgentRows(env, user, agent.name_key, name);
+    rows = rewrite.rows;
+    stmts.push(
+      env.DB.prepare("UPDATE agents SET name = ?, name_key = ? WHERE id = ?").bind(name, agentKey(name), agent.id),
+      ...rewrite.stmts,
+      auditStmt(env, user, "agent.update", name, `Renamed agent ${agent.name} to ${name} (${rows} rows)`)
+    );
+  }
+  if (typeof body.active === "boolean" && body.active !== Boolean(agent.active)) {
+    stmts.push(
+      env.DB.prepare("UPDATE agents SET active = ? WHERE id = ?").bind(body.active ? 1 : 0, agent.id),
+      auditStmt(env, user, "agent.update", agent.name, `${body.active ? "Reactivated" : "Deactivated"} agent ${agent.name}`)
+    );
+  }
+  if (stmts.length) await env.DB.batch([...stmts, metaSet(env, "modified_at", new Date().toISOString())]);
+  return { success: true, rows };
+}
+
+// Folds a duplicate agent into the one to keep, moving its register rows across.
+async function mergeAgents(env: Env, user: User, body: any) {
+  const from: any = await env.DB.prepare("SELECT * FROM agents WHERE id = ?").bind(body?.fromId ?? null).first();
+  const into: any = await env.DB.prepare("SELECT * FROM agents WHERE id = ?").bind(body?.intoId ?? null).first();
+  if (!from || !into) throw new HttpError(404, "That agent is no longer on the list.");
+  if (from.id === into.id) throw new HttpError(422, "Choose two different agents to merge.");
+  const rewrite = await rewriteAgentRows(env, user, from.name_key, into.name);
+  await env.DB.batch([
+    ...rewrite.stmts,
+    env.DB.prepare("DELETE FROM agents WHERE id = ?").bind(from.id),
+    auditStmt(env, user, "agent.merge", into.name, `Merged agent ${from.name} into ${into.name} (${rewrite.rows} rows)`),
+    metaSet(env, "modified_at", new Date().toISOString()),
+  ]);
+  return { success: true, rows: rewrite.rows };
+}
+
+/* ------------------------------------------------------------------ */
+/* Notification log, read state and history                            */
+/* ------------------------------------------------------------------ */
+
+// The day counts change daily, so they are worked out when read instead of being stored.
+const snapshotOf = (item: any) => {
+  const { days, expiryDays, ...rest } = item;
+  return JSON.stringify(rest);
+};
+
+// Records what is open now, and marks anything no longer open as resolved.
+async function syncNotificationLog(env: Env, items: any[]) {
+  const { results } = await env.DB.prepare("SELECT id, data, resolved_at FROM notification_log").all();
+  const logged = new Map<string, any>((results || []).map((r: any) => [r.id, r]));
+  const open = new Set(items.map((item) => item.id));
+  const now = new Date().toISOString();
+  const stmts: any[] = [];
+  for (const item of items) {
+    const prev = logged.get(item.id);
+    const data = snapshotOf(item);
+    if (!prev) stmts.push(env.DB.prepare("INSERT INTO notification_log(id, data, first_seen) VALUES (?, ?, ?)").bind(item.id, data, now));
+    else if (prev.resolved_at || prev.data !== data) stmts.push(env.DB.prepare("UPDATE notification_log SET data = ?, resolved_at = NULL WHERE id = ?").bind(data, item.id));
+  }
+  for (const [id, row] of logged) {
+    if (!open.has(id) && !row.resolved_at) stmts.push(env.DB.prepare("UPDATE notification_log SET resolved_at = ? WHERE id = ?").bind(now, id));
+  }
+  if (stmts.length) await env.DB.batch(stmts);
+}
+
+async function notificationStates(env: Env, user: User) {
+  const { results } = await env.DB.prepare("SELECT notification_id, read_at, dismissed_at FROM notification_state WHERE user_id = ?").bind(user.id).all();
+  return new Map<string, any>((results || []).map((r: any) => [r.notification_id, r]));
+}
+
+async function notifications(env: Env, user: User) {
+  const { today, items } = await openNotifications(env);
+  await syncNotificationLog(env, items);
+  const states = await notificationStates(env, user);
+  const withState = items.map((item) => {
+    const state = states.get(item.id);
+    return { ...item, read: Boolean(state?.read_at), dismissed: Boolean(state?.dismissed_at) };
+  });
+  const visible = withState.filter((item) => !item.dismissed);
+  return {
+    today,
+    thresholdDays: ALERT_DAYS,
+    refundReminderDays: REFUND_REMINDER_DAYS,
+    chequeValidDays: CHEQUE_VALID_DAYS,
+    items: visible,
+    unread: visible.filter((item) => !item.read).length,
+    dismissed: withState.length - visible.length,
+  };
+}
+
+async function notificationHistory(env: Env, user: User) {
+  const { today, shipments, items } = await openNotifications(env);
+  await syncNotificationLog(env, items);
+  const states = await notificationStates(env, user);
+  const { results } = await env.DB.prepare("SELECT id, data, first_seen, resolved_at FROM notification_log ORDER BY first_seen DESC LIMIT 1000").all();
+  const byRow = new Map(shipments.map((s) => [s.row, s]));
+  return {
+    today,
+    items: (results || []).map((r: any) => {
+      const item = JSON.parse(r.data);
+      const state = states.get(r.id);
+      const shipment = byRow.get(item.row);
+      const received = item.kind === "refund" ? shipment?.refundStatus === RECEIVED : shipment?.paymentStatus === RECEIVED;
+      const iso = item.date ? toIsoDate(item.date) : null;
+      const expires = item.expires ? toIsoDate(item.expires) : null;
+      return {
+        ...item,
+        days: iso ? daysBetween(today, iso) : null,
+        expiryDays: expires ? daysBetween(today, expires) : null,
+        firstSeen: r.first_seen,
+        resolvedAt: r.resolved_at,
+        read: Boolean(state?.read_at),
+        dismissed: Boolean(state?.dismissed_at),
+        // Only a "received" tick can be undone. A row deleted or moved out of range cannot.
+        canReopen: Boolean(r.resolved_at && received),
+      };
+    }),
+  };
+}
+
+async function setNotificationState(env: Env, user: User, body: any) {
+  const ids = body?.ids;
+  if (!Array.isArray(ids) || !ids.length || ids.length > 500 || !ids.every((id: any) => typeof id === "string" && id.length <= 300)) {
+    throw new HttpError(422, "'ids' must be a list of 1 to 500 notification ids.");
+  }
+  if (typeof body.read !== "boolean" && typeof body.dismissed !== "boolean") throw new HttpError(422, "Send 'read' or 'dismissed'.");
+  const now = new Date().toISOString();
+  const read = typeof body.read === "boolean" ? (body.read ? now : null) : undefined;
+  const dismissed = typeof body.dismissed === "boolean" ? (body.dismissed ? now : null) : undefined;
+  await env.DB.batch(
+    ids.map((id: string) =>
+      env.DB.prepare(
+        `INSERT INTO notification_state(user_id, notification_id, read_at, dismissed_at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(user_id, notification_id) DO UPDATE SET
+           read_at = CASE WHEN ?5 THEN excluded.read_at ELSE read_at END,
+           dismissed_at = CASE WHEN ?6 THEN excluded.dismissed_at ELSE dismissed_at END`
+      ).bind(user.id, id, read ?? null, dismissed ?? null, read !== undefined ? 1 : 0, dismissed !== undefined ? 1 : 0)
+    )
+  );
+  return { success: true };
+}
+
+/* ------------------------------------------------------------------ */
+/* Scanned documents                                                   */
+/* ------------------------------------------------------------------ */
+
+// The scanner stores each document it reads (named by SHA-256) and reports it; this keeps the
+// list. Scanning the same file again refreshes the entry instead of adding another.
+async function recordDocument(env: Env, user: User, payload: any, exitNo: string): Promise<string | null> {
+  const doc = payload?.document;
+  if (!isObj(doc) || typeof doc.id !== "string" || !/^[0-9a-f]{64}$/.test(doc.id) || typeof doc.object !== "string") return null;
+  const filename = cleanText(payload.filename).slice(0, 255) || "document";
+  await env.DB.prepare(
+    `INSERT INTO documents(id, object, filename, content_type, size, pages, scanned_at, scanned_by, exit_no)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+     ON CONFLICT(id) DO UPDATE SET filename = excluded.filename, scanned_at = excluded.scanned_at,
+       scanned_by = excluded.scanned_by, exit_no = COALESCE(documents.exit_no, excluded.exit_no)`
+  ).bind(doc.id, doc.object, filename, cleanText(doc.contentType) || "application/octet-stream", Number(doc.size) || 0,
+    Number(payload.pages) || null, new Date().toISOString(), user.username, exitNo || null).run();
+  return doc.id;
+}
+
+async function listDocuments(env: Env) {
+  const { results } = await env.DB.prepare(
+    "SELECT id, filename, content_type AS contentType, size, pages, scanned_at AS scannedAt, scanned_by AS scannedBy, exit_no AS exitNo, rownum FROM documents ORDER BY scanned_at DESC LIMIT 5000"
+  ).all();
+  return { documents: results || [], viewable: Boolean(signerKey(env)) };
+}
+
+function signerKey(env: Env): { client_email: string; private_key: string } | null {
+  try {
+    const key = JSON.parse(env.GCS_SIGNER_KEY || "");
+    return typeof key?.client_email === "string" && typeof key?.private_key === "string" ? key : null;
+  } catch {
+    return null;
+  }
+}
+
+// RFC 3986 encoding, as Cloud Storage's V4 signatures require.
+const rfc3986 = (value: string) => encodeURIComponent(value).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+
+let signingKeyCache: { pem: string; key: CryptoKey } | null = null;
+async function signingKey(pem: string): Promise<CryptoKey> {
+  if (signingKeyCache?.pem === pem) return signingKeyCache.key;
+  const body = pem.replace(/-----(BEGIN|END) PRIVATE KEY-----/g, "").replace(/\s+/g, "");
+  const der = Uint8Array.from(atob(body), (c) => c.charCodeAt(0));
+  const key = await crypto.subtle.importKey("pkcs8", der, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["sign"]);
+  signingKeyCache = { pem, key };
+  return key;
+}
+
+// A V4 signed URL: the browser fetches the file straight from Cloud Storage for ten minutes,
+// without the bucket ever being public.
+async function signedDocumentUrl(env: Env, object: string, filename: string, contentType: string, download: boolean): Promise<string> {
+  const key = signerKey(env);
+  const bucket = (env.DOCUMENTS_BUCKET || "").trim();
+  if (!key || !bucket) throw new HttpError(503, "Viewing documents is not set up yet (DOCUMENTS_BUCKET and GCS_SIGNER_KEY).");
+  const now = new Date();
+  const datetime = now.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, ""); // 20261115T101500Z
+  const date = datetime.slice(0, 8);
+  const scope = `${date}/auto/storage/goog4_request`;
+  const host = "storage.googleapis.com";
+  const path = `/${bucket}/${object.split("/").map(rfc3986).join("/")}`;
+  const safeName = filename.replace(/["\\\r\n]/g, "_");
+  const params: Record<string, string> = {
+    "X-Goog-Algorithm": "GOOG4-RSA-SHA256",
+    "X-Goog-Credential": `${key.client_email}/${scope}`,
+    "X-Goog-Date": datetime,
+    "X-Goog-Expires": "600",
+    "X-Goog-SignedHeaders": "host",
+    "response-content-disposition": `${download ? "attachment" : "inline"}; filename="${safeName}"`,
+    "response-content-type": contentType,
+  };
+  const query = Object.keys(params).sort().map((k) => `${rfc3986(k)}=${rfc3986(params[k])}`).join("&");
+  const canonical = ["GET", path, query, `host:${host}`, "", "host", "UNSIGNED-PAYLOAD"].join("\n");
+  const digest = toHex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical)));
+  const toSign = ["GOOG4-RSA-SHA256", datetime, scope, digest].join("\n");
+  const signature = toHex(await crypto.subtle.sign("RSASSA-PKCS1-v1_5", await signingKey(key.private_key), new TextEncoder().encode(toSign)));
+  return `https://${host}${path}?${query}&X-Goog-Signature=${signature}`;
+}
+
+async function documentFile(env: Env, id: string, download: boolean): Promise<Response> {
+  if (!/^[0-9a-f]{64}$/.test(id)) throw new HttpError(422, "Unknown document.");
+  const doc: any = await env.DB.prepare("SELECT object, filename, content_type FROM documents WHERE id = ?").bind(id).first();
+  if (!doc) throw new HttpError(404, "This document is no longer in the list.");
+  const location = await signedDocumentUrl(env, doc.object, doc.filename, doc.content_type, download);
+  return new Response(null, { status: 302, headers: { location, "cache-control": "no-store" } });
+}
+
+/* ------------------------------------------------------------------ */
 /* Router                                                              */
 /* ------------------------------------------------------------------ */
+
+function requireAdmin(user: User) {
+  if (user.role !== "admin") throw new HttpError(403, "Only an admin can do this.");
+}
 
 async function route(request: Request, env: Env, url: URL): Promise<Response> {
   const { pathname } = url;
@@ -951,14 +1974,26 @@ async function route(request: Request, env: Env, url: URL): Promise<Response> {
 
   if (!pathname.startsWith("/api/")) return env.ASSETS.fetch(request);
 
+  // The only routes open without signing in.
+  if (method === "GET" && pathname === "/api/health") {
+    return json({
+      status: "ok",
+      apiKeyConfigured: Boolean((env.SAFECUBE_API || "").trim()),
+      provider: "SafeCube/Sinay Container Tracking API",
+    });
+  }
+  if (method === "POST" && pathname === "/api/auth/login") return login(env, request, url);
+
+  const user = await currentUser(env, request);
+  if (!user) throw new HttpError(401, "Please sign in.");
+
+  if (method === "GET" && pathname === "/api/auth/me") return json({ user: publicUser(user) });
+  if (method === "POST" && pathname === "/api/auth/logout") return logout(env, request, url);
+  if (method === "POST" && pathname === "/api/auth/password") return json(await changePassword(env, request, user, await readJson(request)));
+  if (user.mustChange) throw new HttpError(403, "Change your password to continue.");
+
   if (method === "GET") {
     switch (pathname) {
-      case "/api/health":
-        return json({
-          status: "ok",
-          apiKeyConfigured: Boolean((env.SAFECUBE_API || "").trim()),
-          provider: "SafeCube/Sinay Container Tracking API",
-        });
       case "/api/carriers":
         return json({
           carriers: Object.entries(carrierScac(env)).map(([name, sealine]) => ({ name, sealine, configured: true })),
@@ -977,30 +2012,107 @@ async function route(request: Request, env: Env, url: URL): Promise<Response> {
         return downloadExcel(env, (url.searchParams.get("format") || "xlsx").toLowerCase());
       case "/api/shipments":
         return json(await listShipments(env));
+      case "/api/sync":
+        return json({ version: (await env.DB.prepare("SELECT value FROM meta WHERE key = 'modified_at'").first())?.value ?? null });
       case "/api/notifications":
-        return json(await notifications(env));
+        return json(await notifications(env, user));
+      case "/api/notifications/history":
+        return json(await notificationHistory(env, user));
+      case "/api/register/row":
+        return json(await getEntry(env, Number(queryParam(url, "row", 1, 12))));
+      case "/api/agents":
+        return json(await listAgents(env));
+      case "/api/documents":
+        return json(await listDocuments(env));
+      case "/api/documents/file":
+        return documentFile(env, url.searchParams.get("id") || "", url.searchParams.get("download") === "1");
+      case "/api/register/deleted":
+        requireAdmin(user);
+        return json(await listDeletedRows(env));
+      case "/api/users":
+        requireAdmin(user);
+        return json(await listUsers(env));
+      case "/api/audit":
+        requireAdmin(user);
+        return json(await listAudit(env, url));
     }
   } else if (method === "POST") {
     switch (pathname) {
       case "/api/update-excel":
         return json(
-          await updateExcel(env, queryParam(url, "bl_number", 5, 80), url.searchParams.get("carrier"))
+          await updateExcel(env, user, queryParam(url, "bl_number", 5, 80), url.searchParams.get("carrier"))
         );
       case "/api/shipments/update":
-        return json(await updateShipment(env, await readJson(request)));
+        return json(await updateShipment(env, user, await readJson(request)));
+      case "/api/register/create":
+        return json(await createEntry(env, user, await readJson(request)));
+      case "/api/register/update":
+        return json(await updateEntry(env, user, await readJson(request)));
+      case "/api/notifications/state":
+        return json(await setNotificationState(env, user, await readJson(request)));
+      case "/api/scan":
+        return json(await scanDocument(request, env, user));
+      case "/api/scan/save":
+        return json(await saveScan(env, user, await readJson(request)));
       case "/api/register/delete":
-        return json(await deleteRegisterRows(env, await readJson(request)));
+        requireAdmin(user);
+        return json(await deleteRegisterRows(env, user, await readJson(request)));
+      case "/api/register/restore":
+        requireAdmin(user);
+        return json(await restoreRow(env, user, await readJson(request)));
+      case "/api/users":
+        requireAdmin(user);
+        return json(await createUser(env, user, await readJson(request)));
+      case "/api/users/update":
+        requireAdmin(user);
+        return json(await updateUser(env, user, await readJson(request)));
+      case "/api/agents":
+        requireAdmin(user);
+        return json(await addAgent(env, user, await readJson(request)));
+      case "/api/agents/update":
+        requireAdmin(user);
+        return json(await updateAgent(env, user, await readJson(request)));
+      case "/api/agents/merge":
+        requireAdmin(user);
+        return json(await mergeAgents(env, user, await readJson(request)));
     }
   }
   throw new HttpError(404, "Not found");
 }
 
+// Nightly database backup (cron in wrangler.jsonc). The Worker only starts it: the scanner service
+// on Google Cloud asks Cloudflare for a full SQL export and keeps it in the documents bucket, so
+// none of the work counts against the Worker's CPU limit.
+async function runBackup(env: Env): Promise<void> {
+  const scannerUrl = (env.SCANNER_URL || "").trim().replace(/\/+$/, "");
+  const scannerKey = (env.SCANNER_API_KEY || "").trim();
+  if (!scannerUrl || !scannerKey) {
+    console.error("Backup skipped: SCANNER_URL and SCANNER_API_KEY are not set.");
+    return;
+  }
+  // Google's front end refuses a POST without Content-Length, so send an empty JSON body.
+  const response = await fetch(`${scannerUrl}/backup`, {
+    method: "POST",
+    headers: { "x-scanner-key": scannerKey, "content-type": "application/json" },
+    body: "{}",
+  });
+  const body = await response.text();
+  if (!response.ok) throw new Error(`Backup failed (HTTP ${response.status}): ${body.slice(0, 500)}`);
+  console.log(`Backup stored: ${body}`);
+}
+
 export default {
+  // Only waitUntil is needed from the context, so it is typed here rather than pulling in the runtime types.
+  async scheduled(_controller: unknown, env: Env, ctx: { waitUntil(promise: Promise<unknown>): void }): Promise<void> {
+    ctx.waitUntil(runBackup(env));
+  },
+
   async fetch(request: Request, env: Env): Promise<Response> {
+    configurePasswordCost(env);
     try {
       return await route(request, env, new URL(request.url));
     } catch (err) {
-      if (err instanceof HttpError) return json({ detail: err.detail }, err.status);
+      if (err instanceof HttpError) return json({ detail: err.detail, ...err.extra }, err.status);
       console.error("Unhandled error", err);
       return json({ detail: "Unexpected server error." }, 500);
     }

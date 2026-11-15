@@ -8,7 +8,7 @@ const COLUMNS = ["est", "date", "exitNo", "cheque", "agent", "eta", "bl", "telex
 const FILTERS = [
   { id: "all", label: "All", test: () => true },
   { id: "arriving", label: `Arriving in ${ALERT_DAYS} days`, test: (s) => s.etaDays !== null && s.etaDays >= 0 && s.etaDays <= ALERT_DAYS },
-  { id: "refunds", label: "Refunds due", test: (s) => s.refundDays !== null && s.refundDays <= ALERT_DAYS && s.refundStatus !== "Received" },
+  { id: "refunds", label: "Refunds due", test: (s) => s.refundDays !== null && s.refundDays <= 0 && s.refundStatus !== "Received" },
   { id: "telex", label: "Telex pending", test: (s) => Boolean(s.bl) && s.telexStatus !== "Released" }
 ];
 
@@ -51,7 +51,7 @@ export function Dashboard({ data, onOpen }) {
       </div>
 
       <ShipmentTable rows={rows} columns={COLUMNS} onOpen={onOpen} empty={shipments ? "No shipments match." : "Loading…"} />
-      <p className="hint muted">Select a row to update the cheque amount, refund date, telex or payment status.</p>
+      <p className="hint muted">Select a row to update the cheque amount, cheque issue date, telex or payment status.</p>
     </section>
   );
 }

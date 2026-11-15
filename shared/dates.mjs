@@ -3,7 +3,7 @@
 // ("22/09/2026", "9-11-2026", "28/11/26", "'08/09/2026"), and some cells are real
 // Excel dates. Everything is stored and compared as "YYYY-MM-DD".
 
-export const DATE_COLUMNS = ["Date", "VESSEL ETD", "VESSEL ETA", "CHEQUE REFUND DATE"];
+export const DATE_COLUMNS = ["Date", "VESSEL ETD", "VESSEL ETA", "CHEQUE DATE"];
 
 const pad = (n) => String(n).padStart(2, "0");
 
@@ -48,6 +48,10 @@ export function parseDateText(value) {
 }
 
 export const toIsoDate = (value) => parseDateText(value)?.iso ?? null;
+
+export function addDays(iso, days) {
+  return new Date(Date.parse(`${iso}T00:00:00Z`) + days * 86400000).toISOString().slice(0, 10);
+}
 
 export function daysBetween(fromIso, toIso) {
   return Math.round((Date.parse(`${toIso}T00:00:00Z`) - Date.parse(`${fromIso}T00:00:00Z`)) / 86400000);

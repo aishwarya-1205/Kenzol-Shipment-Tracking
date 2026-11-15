@@ -62,3 +62,10 @@ fix-dates.sql
 
 # Office lock files
 ~$*
+
+# Uploaded documents and scan results (may contain customer data)
+input/
+output/
+
+# Cloud credentials
+*-key.json

@@ -92,7 +92,7 @@ export async function apiRequest(url, options = {}) {
   try {
     response = await fetch(url, {
       ...options,
-      headers: { Accept: "application/json", ...(options.body ? { "Content-Type": "application/json" } : {}), ...options.headers }
+      headers: { Accept: "application/json", ...(options.body && !(options.body instanceof FormData) ? { "Content-Type": "application/json" } : {}), ...options.headers }
     });
   } catch {
     throw new Error("Could not reach the Kenzol service. Check your connection and try again.");
@@ -102,14 +102,40 @@ export async function apiRequest(url, options = {}) {
     ? await response.json().catch(() => ({}))
     : { detail: await response.text() };
   if (!response.ok) {
+    // An expired session sends the person back to the sign-in page, from any screen.
+    if (response.status === 401 && url !== "/api/auth/login") window.dispatchEvent(new Event("kenzol:signed-out"));
     const detail = payload?.detail || payload?.message || `Request failed (${response.status}).`;
-    throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    const error = new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    error.status = response.status;
+    error.payload = payload;
+    throw error;
   }
   return payload;
 }
 
 export const updateShipment = (row, fields) =>
   apiRequest("/api/shipments/update", { method: "POST", body: JSON.stringify({ row, fields }) });
+
+export const setNotificationState = (ids, state) =>
+  apiRequest("/api/notifications/state", { method: "POST", body: JSON.stringify({ ids, ...state }) });
+
+const DAY_MS = 86400000;
+
+// Sorts a carrier milestone into completed, upcoming, delayed (estimated date has passed with no
+// confirmation) or pending (the carrier gave no date). A date with no time counts until that day ends.
+export function milestoneState(event, now = Date.now()) {
+  const time = Date.parse(event.date);
+  const hasDate = !Number.isNaN(time);
+  const dateOnly = /^\d{4}-\d{2}-\d{2}$|T00:00(:00)?/.test(String(event.date || ""));
+  const deadline = dateOnly ? time + DAY_MS : time;
+  if (event.isActual === true) return "completed";
+  if (event.isActual === false) {
+    if (!hasDate) return "pending";
+    return deadline < now ? "delayed" : "upcoming";
+  }
+  if (!hasDate) return "pending";
+  return time > now ? "upcoming" : "completed";
+}
 
 export function readStorage(key, fallback) {
   try { return JSON.parse(localStorage.getItem(key) ?? "null") ?? fallback; }
