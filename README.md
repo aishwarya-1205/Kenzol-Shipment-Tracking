@@ -18,8 +18,8 @@ Shipment register, Bill of Lading tracking, reminders and document scanning for 
 | Dashboard | Every register row with quick filters (arriving in 15 days, refunds due, telex pending). Click a row to update cheque amount, cheque issue date, telex, payment and refund status. |
 | Track shipment | Live carrier tracking by BL, plus Export / Import / Local views. Clicking the logo always opens this page. |
 | Shipping agents | Every shipment of one agent. |
-| Register | Full table with a filter under every column (dropdowns for short lists, text for the rest), sorting, a column picker (Standard / All, remembered per browser), a row panel with every field and ↑/↓ navigation, Add entry, Sync BL, .xlsx download, cheque total of the rows shown. |
-| Scan document | Upload a declaration; review what was read next to the register; save. **Documents** tab: every scanned file, filed by month. |
+| Register | Full table, **date-wise by default** (Order menu: Date newest/oldest first, or recently added; rows from a BL sync with no Date yet are placed by their ETD), a filter under every column (dropdowns for short lists, text for the rest), sorting by any heading (click again to reverse), a column picker (Standard / All; columns and order remembered per browser), a row panel with every field and ↑/↓ navigation, Add entry, Sync by BL **or container number**, .xlsx download, cheque total of the rows shown. The Dashboard lists rows date-wise too. |
+| Scan document | Upload a declaration, or **Enter manually** to type the same columns by hand; review the values next to the register row with that Exit No; save. **Documents** tab: every scanned file, filed by month. |
 | Notification history | Every reminder, in two sections, with read / dismissed / resolved state per person. |
 | Admin | Users, Agent Master (merge spellings), Activity log, Deleted rows (restore). |
 
@@ -110,6 +110,16 @@ $env:SCANNER_API_KEY = "<long random value>"
 scanner\.venv\Scripts\python -m uvicorn app:app --app-dir scanner --port 8000
 ```
 
+What the scanner does when the OCR is imperfect (each case leaves a note beside the value for the reviewer):
+
+- **Garbled DEC DATE label** ("D�C DATE"): the date beside DEC NO. is used; if the date itself is unreadable, the cheque date stands in.
+- **MARKS & NUMBERS label overwritten** by its own value: containers are taken from anywhere on the declaration page. A container whose check digit fails is corrected only when a lookalike-letter fix (SOBU → SUDU) matches the owner code of another container on the same form; otherwise it is flagged.
+- **Cheque number missing**: it is printed only on the deposit receipt, so a declaration scanned without its receipt page has none. A receipt for a different declaration (its "Transit/NNNN" does not match the Exit No) is flagged.
+- **Not a declaration** (none of the form's labels): nothing is read and the file is not kept in the bucket.
+- **Garbled EXIT PORT label** ("EXIT POAT"): the box written "<place>/U.A.E." in the lower half of the form is used.
+- **Truck exports** ("VEH NO: 18627-DXB" under MARKS & NUMBERS): the vehicle registration goes in Container No as `VEHICLE NO. 18627 DXB`, as the register has always recorded trucks; NO. OF CONTAINERS stays blank.
+- **Voyage by container**: on the review screen, *Look up voyage of …* asks the tracking provider about the first container and fills the BL (when the carrier reports one), shipping line, ETD and ETA that are still blank, and shows the vessel name.
+
 Nothing is saved until someone reviews the values. Where a document goes:
 
 1. The register row with the same Exit No (spaces and leading zeros ignored).
@@ -146,7 +156,7 @@ gcloud run deploy kenzol-scanner --source scanner --region $REGION `
 - `--allow-unauthenticated` only opens the URL; every scan still needs the `x-scanner-key` header. `--max-instances 1` caps the cost.
 - The service URL answers `/health` with `{"status":"ok"}`. Point the Worker at it: `npx wrangler secret put SCANNER_URL` (the URL) and `gcloud secrets versions access latest --secret scanner-api-key --project $PROJECT | npx wrangler secret put SCANNER_API_KEY`.
 - A deploy is live only when it prints `Service [...] revision [...] has been deployed`. Until then scans go to the previous revision; check with `gcloud run revisions list --service kenzol-scanner --region me-central1`.
-- After a quiet spell the service scales to zero; the next scan waits a minute or two while an instance starts and loads the models.
+- After a quiet spell the service scales to zero, and a new instance takes about a minute to start (it loads the models and runs one warm-up conversion before it opens its port, so the first scan is not slower than the rest). A scan sent straight to a sleeping scanner used to run past the time Cloudflare keeps a request open, so it failed and only a second attempt worked. The Scan page now wakes the scanner when it opens (`GET /api/scan/ready`, which waits on the scanner's `/health`) and, if it is still starting when a file is chosen, shows "Starting the scanner…" and uploads once it answers. Setting `--min-instances 1` removes the wait altogether, at the cost of keeping one instance running all the time.
 - Costs: Cloud Run normally stays within the free tier; the ~3–4 GB image in Artifact Registry is roughly $0.30 a month; document storage in me-central1 is about $0.02–0.03 per GB a month.
 
 ### Scanned documents

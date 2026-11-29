@@ -24,7 +24,7 @@ from pathlib import Path
 from fastapi import FastAPI, File, Header, HTTPException, UploadFile
 
 from backup import BackupError, run_backup
-from scan import SUPPORTED_SUFFIXES, build_converter, extract
+from scan import SUPPORTED_SUFFIXES, build_converter, extract, warm_up
 
 MAX_BYTES = 20 * 1024 * 1024
 CONTENT_TYPES = {
@@ -39,6 +39,11 @@ if not API_KEY:
 
 app = FastAPI(title="Kenzol document scanner", docs_url=None, redoc_url=None, openapi_url=None)
 converter = build_converter()
+# Before the port opens, so it runs during Cloud Run's start-up (with its CPU boost), not in a scan.
+try:
+    warm_up(converter)
+except Exception:
+    logging.exception("Warm-up conversion failed; the first scan will be slower")
 convert_lock = threading.Lock()  # one scan at a time: each one uses every CPU core
 _bucket = None
 
@@ -101,7 +106,8 @@ def scan(file: UploadFile = File(...), x_scanner_key: str = Header(default="")) 
             except Exception as err:
                 raise HTTPException(422, "This file could not be read as a document.") from err
     result["filename"] = name
-    result["document"] = keep(content, suffix)
+    # Only declarations and deposit receipts are kept; anything else uploaded by mistake is not stored.
+    result["document"] = keep(content, suffix) if result["isDeclaration"] else None
     return result
 
 

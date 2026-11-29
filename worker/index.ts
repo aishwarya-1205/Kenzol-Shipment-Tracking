@@ -232,14 +232,19 @@ function getApiKey(env: Env): string {
   return key;
 }
 
-async function trackShipment(env: Env, blNumber: string, carrier: string | null): Promise<any> {
+// A container number (ISO 6346: owner code, U/J/Z, six digits and a check digit) rather than a BL.
+const CONTAINER_NUMBER = /^[A-Z]{3}[UJZ]\d{7}$/;
+const isContainerNumber = (value: string) => CONTAINER_NUMBER.test(value.replace(/\s+/g, "").toUpperCase());
+
+// Tracks a BL, or with type "CT" a single container (the provider finds its carrier and voyage).
+async function trackShipment(env: Env, blNumber: string, carrier: string | null, type: "BL" | "CT" = "BL"): Promise<any> {
   const apiKey = getApiKey(env);
-  const shipmentNumber = blNumber.replace(/\s+/g, "");
-  if (!shipmentNumber) throw new HttpError(422, "Enter a Bill of Lading number.");
+  const shipmentNumber = type === "CT" ? blNumber.replace(/\s+/g, "").toUpperCase() : blNumber.replace(/\s+/g, "");
+  if (!shipmentNumber) throw new HttpError(422, type === "CT" ? "Enter a container number." : "Enter a Bill of Lading number.");
 
   const params = new URLSearchParams({
     shipmentNumber,
-    shipmentType: "BL",
+    shipmentType: type,
     route: "true",
     ais: "false",
   });
@@ -326,6 +331,8 @@ async function trackShipment(env: Env, blNumber: string, carrier: string | null)
 
   const normalized = normalizeProviderResponse(providerData, shipmentNumber);
   if (selectedCarrier) normalized.selectedCarrier = selectedCarrier;
+  // A container lookup reports the container as the shipment; some carriers add its BL as well.
+  if (type === "CT") normalized.reportedBl = cleanText(firstPresent(metadata.billOfLading, metadata.blNumber, metadata.bl)) || null;
   return normalized;
 }
 
@@ -518,8 +525,36 @@ const displayDate = (value: any) => (value === null || value === undefined ? nul
 /* Endpoints                                                           */
 /* ------------------------------------------------------------------ */
 
+// The voyage of one container, for filling in a scanned or typed entry before it is saved.
+// The provider does not always report the BL for a container; then bl is null.
+async function lookupContainer(env: Env, number: string) {
+  const container = number.replace(/\s+/g, "").toUpperCase();
+  if (!isContainerNumber(container)) throw new HttpError(422, "Enter a container number such as SUDU7520214.");
+  const shipment = await trackShipment(env, container, null, "CT");
+  const route = shipment.providerRoute || {};
+  const known = (value: any) => (value && !["Not provided by carrier", "Carrier not identified"].includes(String(value)) ? value : null);
+  const vessels = (shipment.vessels || []).map((v: any) => cleanText(v?.name)).filter(Boolean);
+  return {
+    container,
+    bl: shipment.reportedBl,
+    shippingLine: known(shipment.carrier),
+    vessel: [...new Set(vessels)].join(" / ") || null,
+    etd: toIsoDate(cleanText(routeField(route, "pol", "prepol", "prePol"))),
+    eta: toIsoDate(cleanText(firstPresent(shipment.eta, routeField(route, "pod", "postpod", "postPod")))),
+    origin: known(shipment.origin),
+    destination: known(shipment.destination),
+    status: shipment.status,
+  };
+}
+
+// Columns a customs declaration fills in for its own exit (see updateExcel).
+const DECLARED_COLUMNS = ["Container No", "NO. OF CONTAINERS", "point of loading", "Destination"];
+
 async function updateExcel(env: Env, user: User, blNumber: string, carrier: string | null) {
-  const shipment = await trackShipment(env, blNumber, carrier);
+  // A container number syncs the rows holding that container, instead of the rows of a BL.
+  const byContainer = isContainerNumber(blNumber);
+  if (byContainer) blNumber = blNumber.replace(/\s+/g, "").toUpperCase();
+  const shipment = await trackShipment(env, blNumber, carrier, byContainer ? "CT" : "BL");
   const providerRoute = shipment.providerRoute || {};
   const containerNumbers: string[] = (shipment.containers || [])
     .map((c: any) => cleanText(c?.containerNumber))
@@ -535,9 +570,11 @@ async function updateExcel(env: Env, user: User, blNumber: string, carrier: stri
   // Token match, so a row holding "A/B" is updated when either BL is synced.
   const target = blTokens(blNumber);
   const rows = await loadRows(env);
+  const containerHeader = hm.get("container no") ?? "Container No";
   const matching = rows
-    .filter((r) => [...keyTokens(r.blKey)].some((t) => target.has(t)))
-    .map((r) => ({ rownum: r.rownum, data: JSON.parse(r.data) }));
+    .map((r) => ({ rownum: r.rownum, blKey: r.blKey, data: JSON.parse(r.data) }))
+    .filter((r) => (byContainer ? containerSet(r.data[containerHeader]).has(blNumber) : [...keyTokens(r.blKey)].some((t) => target.has(t))))
+    .map((r) => ({ rownum: r.rownum, data: r.data }));
 
   const candidate: Record<string, any> = {
     "Shipping Line": shipment.carrier,
@@ -547,8 +584,13 @@ async function updateExcel(env: Env, user: User, blNumber: string, carrier: stri
     Destination: shipment.destination,
     "VESSEL ETD": etd,
     "VESSEL ETA": eta,
-    "BL NUMBER": shipment.shipmentNumber || blNumber,
+    "BL NUMBER": byContainer ? shipment.reportedBl : shipment.shipmentNumber || blNumber,
   };
+  if (byContainer) {
+    // A container lookup knows only that one container, so it never replaces a row's list.
+    candidate["Container No"] = matching.length ? null : blNumber;
+    candidate["NO. OF CONTAINERS"] = matching.length ? null : 1;
+  }
   const unavailable = new Set(["", "—", "Not provided by carrier", "Carrier not identified", "Status unavailable"]);
   const updates: Record<string, any> = {}; // actual header -> value
   const fieldsUpdated: string[] = [];
@@ -563,6 +605,7 @@ async function updateExcel(env: Env, user: User, blNumber: string, carrier: stri
     throw new HttpError(502, "The provider returned no usable fields to write to the register.");
   }
 
+  const what = `${byContainer ? "container" : "BL"} ${blNumber}`;
   const stmts: any[] = [];
   const rowsUpdated: number[] = [];
   const createdNewRow = matching.length === 0;
@@ -571,20 +614,28 @@ async function updateExcel(env: Env, user: User, blNumber: string, carrier: stri
     stmts.push(
       env.DB.prepare("INSERT INTO rows(rownum, bl_key, data) VALUES (?, ?, ?)").bind(
         next,
-        blKeyOf(updates[blHeader]),
+        blKeyOf(updates[blHeader] ?? ""),
         JSON.stringify(updates)
       ),
-      auditStmt(env, user, "row.create", next, `Added row ${next} by syncing BL ${blNumber} from the carrier`, diffFields({}, updates))
+      auditStmt(env, user, "row.create", next, `Added row ${next} by syncing ${what} from the carrier`, diffFields({}, updates))
     );
     rowsUpdated.push(next);
   } else {
-    // Existing rows keep the BL as typed (it may list several BLs).
-    delete updates[blHeader];
+    // Existing rows keep the BL as typed (it may list several BLs); a container sync only fills a blank one.
+    if (!byContainer) delete updates[blHeader];
+    const exitHeader = hm.get("exit no") ?? "Exit No";
+    const declared = DECLARED_COLUMNS.map((c) => hm.get(c.toLowerCase())).filter(Boolean) as string[];
     for (const r of matching) {
-      const changes = diffFields(r.data, { ...r.data, ...updates });
-      Object.assign(r.data, updates);
+      const own = { ...updates };
+      if (byContainer && String(r.data[blHeader] ?? "").trim()) delete own[blHeader];
+      // A row with an Exit No holds what its declaration says. One BL is often split over several
+      // exits, so the BL's full container list and the carrier's port names would overwrite the
+      // exit's own; the carrier only fills these where the row has nothing yet.
+      if (!isBlankCell(r.data[exitHeader])) for (const h of declared) if (!isBlankCell(r.data[h])) delete own[h];
+      const changes = diffFields(r.data, { ...r.data, ...own });
+      Object.assign(r.data, own);
       stmts.push(saveRowStmt(env, r.rownum, r.data, blHeader));
-      if (Object.keys(changes).length) stmts.push(auditStmt(env, user, "row.update", r.rownum, `Synced row ${r.rownum} from the carrier for BL ${blNumber}`, changes));
+      if (Object.keys(changes).length) stmts.push(auditStmt(env, user, "row.update", r.rownum, `Synced row ${r.rownum} from the carrier for ${what}`, changes));
       rowsUpdated.push(r.rownum);
     }
   }
@@ -594,8 +645,8 @@ async function updateExcel(env: Env, user: User, blNumber: string, carrier: stri
   return {
     success: true,
     message: createdNewRow
-      ? `Added BL ${blNumber} as a new row in the register.`
-      : `Updated existing register row(s) for BL ${blNumber}.`,
+      ? `Added ${what} as a new row in the register.`
+      : `Updated existing register row(s) for ${what}.`,
     action: createdNewRow ? "created" : "overwritten",
     fileName: (await loadMeta(env)).file_name || "register",
     rowsUpdated,
@@ -922,24 +973,46 @@ const xmlEsc = (s: string) =>
 // Excel serial for a "YYYY-MM-DD" date (days since 1899-12-30).
 const excelSerial = (iso: string) => (Date.parse(`${iso}T00:00:00Z`) - Date.UTC(1899, 11, 30)) / 86400000;
 
+// The download's columns, in the order the register screen groups them (declaration, voyage,
+// cheque and payment). Any other column the register has follows these.
+const EXPORT_ORDER = [
+  "Date", "Exit No", "TYPE", "EST NUMBER", "CONSIGNEE NAME", "Agent Name",
+  "BL NUMBER", "Shipping Line", "point of loading", "Destination", "VESSEL ETD", "VESSEL ETA", "NO. OF CONTAINERS", "Container No",
+  "CHEQUE NUMBER", "CHEQUE AMOUNT", "CHEQUE DATE", "REFUND STATUS", "PAYMENT STATUS", "TELEX STATUS",
+];
+// Column widths in characters. Long text wraps inside its own column: without that, Excel lets it
+// run over the empty cells beside it and a value reads as if it belonged to the next columns.
+const EXPORT_WIDTH: Record<string, number> = {
+  "date": 12, "exit no": 20, "type": 18, "est number": 11, "consignee name": 32, "agent name": 26,
+  "bl number": 22, "shipping line": 16, "point of loading": 24, "destination": 26, "vessel etd": 12, "vessel eta": 12,
+  "no. of containers": 11, "container no": 30, "cheque number": 12, "cheque amount": 14, "cheque date": 12,
+  "refund status": 12, "payment status": 12, "telex status": 12,
+};
+const AMOUNT_COLUMNS = new Set(["cheque amount"]);
+
 // Date columns are written as real date cells shown as dd/mm/yyyy, so opening the file
 // in Excel never re-reads a day/month text as month/day.
 function buildXlsx(headers: string[], rows: any[][]): Uint8Array {
   const dateCols = new Set(headers.flatMap((h, i) => (isDateColumn(h) ? [i] : [])));
-  const cell = (r: number, c: number, v: any, style = 0): string => {
+  const amountCols = new Set(headers.flatMap((h, i) => (AMOUNT_COLUMNS.has(h.toLowerCase()) ? [i] : [])));
+  // Styles (see styles.xml below): 1 heading, 2 date, 3 wrapped text, 4 amount.
+  const cell = (r: number, c: number, v: any, style = 3): string => {
     if (v === null || v === undefined || v === "") return "";
     const ref = `${colName(c)}${r}`;
     const iso = r > 1 && dateCols.has(c) ? toIsoDate(v) : null;
     if (iso) return `<c r="${ref}" s="2"><v>${excelSerial(iso)}</v></c>`;
-    const s = style ? ` s="${style}"` : "";
-    if (typeof v === "number" && Number.isFinite(v)) return `<c r="${ref}"${s}><v>${v}</v></c>`;
-    return `<c r="${ref}"${s} t="inlineStr"><is><t xml:space="preserve">${xmlEsc(String(v))}</t></is></c>`;
+    if (typeof v === "number" && Number.isFinite(v)) return `<c r="${ref}" s="${amountCols.has(c) ? 4 : style}"><v>${v}</v></c>`;
+    return `<c r="${ref}" s="${style}" t="inlineStr"><is><t xml:space="preserve">${xmlEsc(String(v))}</t></is></c>`;
   };
   const sheetRows = [`<row r="1">${headers.map((h, i) => cell(1, i, h, 1)).join("")}</row>`];
   rows.forEach((vals, i) => {
     const r = i + 2;
     sheetRows.push(`<row r="${r}">${vals.map((v, c) => cell(r, c, v)).join("")}</row>`);
   });
+  const lastCol = colName(Math.max(headers.length - 1, 0));
+  const range = `A1:${lastCol}${rows.length + 1}`;
+  const cols = headers.map((h, i) => `<col min="${i + 1}" max="${i + 1}" width="${EXPORT_WIDTH[h.toLowerCase()] ?? 18}" customWidth="1"/>`).join("");
+  const frozen = `<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>`;
 
   const X = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
   const files: Record<string, Uint8Array> = {
@@ -950,16 +1023,16 @@ function buildXlsx(headers: string[], rows: any[][]): Uint8Array {
       `${X}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`
     ),
     "xl/workbook.xml": strToU8(
-      `${X}<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>`
+      `${X}<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets><definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">Sheet1!$A$1:$${lastCol}$${rows.length + 1}</definedName></definedNames></workbook>`
     ),
     "xl/_rels/workbook.xml.rels": strToU8(
       `${X}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`
     ),
     "xl/styles.xml": strToU8(
-      `${X}<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="dd/mm/yyyy"/></numFmts><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs></styleSheet>`
+      `${X}<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="dd/mm/yyyy"/></numFmts><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFE7ECF3"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="5"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment horizontal="left" vertical="top"/></xf><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment horizontal="left" vertical="top" wrapText="1"/></xf><xf numFmtId="4" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment vertical="top"/></xf></cellXfs></styleSheet>`
     ),
     "xl/worksheets/sheet1.xml": strToU8(
-      `${X}<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${sheetRows.join("")}</sheetData></worksheet>`
+      `${X}<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${frozen}<cols>${cols}</cols><sheetData>${sheetRows.join("")}</sheetData><autoFilter ref="${range}"/></worksheet>`
     ),
   };
   return zipSync(files, { level: 1 });
@@ -971,12 +1044,34 @@ const csvEsc = (v: any) => {
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 };
 
-async function downloadExcel(env: Env, format: string): Promise<Response> {
-  const { headers, meta } = await loadHeaders(env);
-  const rows = (await loadRows(env)).map((r) => {
+// Every column the register holds: its own headers, the columns the app writes (CHEQUE DATE and the
+// statuses are not in older workbooks' headers) and anything else a row carries. Rows come newest
+// first, as the register screen shows them; rows added by a BL sync have no Date and sort by ETD.
+function exportTable(headers: string[], records: RowRec[]): { columns: string[]; rows: any[][] } {
+  const parsed = records.map((r) => {
     const data = JSON.parse(r.data);
-    return headers.map((h) => data[h] ?? null);
+    // Matched without regard to case or stray spaces, so "Container No " still lands under "Container No".
+    const byName = new Map<string, any>();
+    for (const [key, value] of Object.entries(data)) if (!byName.has(key.trim().toLowerCase())) byName.set(key.trim().toLowerCase(), value);
+    return { rownum: r.rownum, byName };
   });
+  const names = new Map<string, string>(); // lower-case -> heading as the register writes it
+  for (const name of [...headers, ...Object.values(EDITABLE).map((spec) => spec.header)]) {
+    if (!names.has(name.trim().toLowerCase())) names.set(name.trim().toLowerCase(), name.trim());
+  }
+  for (const p of parsed) for (const key of p.byName.keys()) if (!names.has(key)) names.set(key, key);
+  const ordered = EXPORT_ORDER.map((c) => c.toLowerCase()).filter((c) => names.has(c));
+  const keys = [...ordered, ...[...names.keys()].filter((k) => !ordered.includes(k))]
+    .filter((k) => parsed.some((p) => !isBlankCell(p.byName.get(k))) || headers.some((h) => h.trim().toLowerCase() === k));
+
+  const sortDate = (p: (typeof parsed)[number]) => toIsoDate(cleanText(p.byName.get("date"))) ?? toIsoDate(cleanText(p.byName.get("vessel etd"))) ?? "";
+  parsed.sort((a, b) => sortDate(b).localeCompare(sortDate(a)) || b.rownum - a.rownum);
+  return { columns: keys.map((k) => names.get(k)!), rows: parsed.map((p) => keys.map((k) => p.byName.get(k) ?? null)) };
+}
+
+async function downloadExcel(env: Env, format: string): Promise<Response> {
+  const { headers: registerHeaders, meta } = await loadHeaders(env);
+  const { columns: headers, rows } = exportTable(registerHeaders, await loadRows(env));
   const stamp = new Intl.DateTimeFormat("sv-SE", {
     timeZone: env.APP_TIMEZONE || "UTC",
     year: "numeric",
@@ -1092,6 +1187,26 @@ function matchScan(rows: RowRec[], headers: string[], exitNo: string, containers
   return { target, linked };
 }
 
+// The scanner sleeps when unused (Cloud Run scales it to zero) and takes about a minute to start.
+// A scan sent to a sleeping scanner then ran past the time Cloudflare keeps a request open, so the
+// first scan of the day failed and only a second attempt worked. The scan page calls this first:
+// asking for /health starts the scanner, and Cloud Run holds the request until it is up. Each call
+// gives up well inside the limit and the page simply asks again.
+const SCANNER_WAKE_MS = 70000;
+const SCANNER_SCAN_MS = 95000;
+
+async function scannerReady(env: Env) {
+  const scannerUrl = (env.SCANNER_URL || "").trim().replace(/\/+$/, "");
+  if (!scannerUrl) throw new HttpError(503, "Document scanning is not set up yet (SCANNER_URL and SCANNER_API_KEY).");
+  const started = Date.now();
+  try {
+    const response = await fetch(`${scannerUrl}/health`, { signal: AbortSignal.timeout(SCANNER_WAKE_MS) });
+    return { ready: response.ok, waitedMs: Date.now() - started };
+  } catch {
+    return { ready: false, waitedMs: Date.now() - started };
+  }
+}
+
 // Runs OCR on the scanner service and reports any register row the document already has.
 // Nothing is written here: the person reviews the values first.
 async function scanDocument(request: Request, env: Env, user: User) {
@@ -1108,8 +1223,14 @@ async function scanDocument(request: Request, env: Env, user: User) {
 
   let response: Response;
   try {
-    response = await fetch(`${scannerUrl}/scan`, { method: "POST", headers: { "x-scanner-key": scannerKey, "content-type": contentType }, body: request.body });
-  } catch {
+    response = await fetch(`${scannerUrl}/scan`, {
+      method: "POST",
+      headers: { "x-scanner-key": scannerKey, "content-type": contentType },
+      body: request.body,
+      signal: AbortSignal.timeout(SCANNER_SCAN_MS),
+    });
+  } catch (err: any) {
+    if (err?.name === "TimeoutError") throw new HttpError(504, "The scanner took too long with this file. Try again; a file with fewer pages scans faster.");
     throw new HttpError(503, "The scanning service is not reachable. Try again shortly.");
   }
   const payload: any = await response.json().catch(() => null);
@@ -1123,7 +1244,16 @@ async function scanDocument(request: Request, env: Env, user: User) {
   const fields = payload.register || {};
   const { target, linked } = matchScan(await loadRows(env), headers, cleanText(fields["Exit No"]?.value), fields["Container No"]?.value, fields["Date"]?.value);
   const documentId = await recordDocument(env, user, payload, cleanText(fields["Exit No"]?.value));
-  return { filename: payload.filename, pages: payload.pages, text: payload.text, tables: payload.tables, fields, existing: target, linked, documentId };
+  return { filename: payload.filename, pages: payload.pages, text: payload.text, tables: payload.tables, fields, existing: target, linked, documentId, isDeclaration: payload.isDeclaration !== false };
+}
+
+// For values typed in by hand instead of scanned: which register row they would go to, so the
+// review screen can show what is there now, exactly as it does for a scan.
+async function matchManual(env: Env, body: any) {
+  const exitNo = typeof body?.exitNo === "string" ? body.exitNo.trim().slice(0, 80) : "";
+  const { headers } = await loadHeaders(env);
+  const { target, linked } = matchScan(await loadRows(env), headers, exitNo, body?.containers, body?.date);
+  return { existing: target, linked };
 }
 
 // Adds the reviewed values to the row the document belongs to (see matchScan), or starts a new
@@ -1150,6 +1280,7 @@ async function saveScan(env: Env, user: User, body: any) {
   const copying = Boolean(linked) && body?.copyFrom === linked!.rownum;
   if (copying) for (const [column, value] of Object.entries(linked!.values)) if (!(column in updates)) updates[column] = value;
   const source = copying ? ` (voyage from row ${linked!.rownum})` : "";
+  const origin = body?.manual === true ? "from values entered by hand" : "from a scanned document";
 
   const stmts: any[] = [];
   let rownum: number;
@@ -1159,14 +1290,14 @@ async function saveScan(env: Env, user: User, body: any) {
     if (existing.how === "container") existing.data[named("Exit No")] = exitNo;
     for (const [column, value] of Object.entries(updates)) existing.data[named(column)] = value;
     stmts.push(saveRowStmt(env, rownum, existing.data, blHeader));
-    stmts.push(auditStmt(env, user, "row.update", rownum, `Updated row ${rownum} from a scanned document${source}`, diffFields(before, existing.data)));
+    stmts.push(auditStmt(env, user, "row.update", rownum, `Updated row ${rownum} ${origin}${source}`, diffFields(before, existing.data)));
   } else {
     rownum = await nextRownum(env);
     const data: Record<string, any> = { [named("Exit No")]: exitNo };
     for (const [column, value] of Object.entries(updates)) data[named(column)] = value;
     stmts.push(
       env.DB.prepare("INSERT INTO rows(rownum, bl_key, data) VALUES (?, ?, ?)").bind(rownum, blHeader ? blKeyOf(data[blHeader]) : "", JSON.stringify(data)),
-      auditStmt(env, user, "row.create", rownum, `Added row ${rownum} from a scanned document${source}`, diffFields({}, data))
+      auditStmt(env, user, "row.create", rownum, `Added row ${rownum} ${origin}${source}`, diffFields({}, data))
     );
   }
   if (typeof body?.documentId === "string" && /^[0-9a-f]{64}$/.test(body.documentId)) {
@@ -2004,8 +2135,12 @@ async function route(request: Request, env: Env, url: URL): Promise<Response> {
         return json(
           await trackShipment(env, queryParam(url, "bl_number", 5, 80), url.searchParams.get("carrier"))
         );
+      case "/api/track/container":
+        return json(await lookupContainer(env, queryParam(url, "number", 11, 20)));
       case "/api/sealines":
         return json(await getSealines(env));
+      case "/api/scan/ready":
+        return json(await scannerReady(env));
       case "/api/excel":
         return json(await excelSummary(env, url.searchParams.get("view") === "all"));
       case "/api/excel/download":
@@ -2052,6 +2187,8 @@ async function route(request: Request, env: Env, url: URL): Promise<Response> {
         return json(await setNotificationState(env, user, await readJson(request)));
       case "/api/scan":
         return json(await scanDocument(request, env, user));
+      case "/api/scan/match":
+        return json(await matchManual(env, await readJson(request)));
       case "/api/scan/save":
         return json(await saveScan(env, user, await readJson(request)));
       case "/api/register/delete":

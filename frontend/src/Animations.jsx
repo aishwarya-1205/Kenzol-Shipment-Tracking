@@ -56,8 +56,8 @@ export function ShipLoader({ label, hint, size = "md" }) {
 }
 
 /* A declaration under a scanning beam, next to an oil can dripping onto a turning gear. */
-export function ScanLoader() {
-  const seconds = useElapsed();
+export function ScanLoader({ waking = false }) {
+  const seconds = useElapsed(waking);
   return (
     <div className="scan-loader" role="status" aria-live="polite">
       <svg viewBox="0 0 220 120" aria-hidden="true">
@@ -101,20 +101,32 @@ export function ScanLoader() {
           <circle cx="166" cy="102" r="2.5" className="anim-gear-hub" />
         </g>
       </svg>
-      <strong>Reading the document…</strong>
-      <span className="muted">Looking for the Exit No, containers and cheque details · {seconds}s</span>
-      <span className="muted small">{seconds < 20 ? "This can take a minute or two." : "The first scan after a quiet spell is slower while the scanner warms up."}</span>
+      {waking ? (
+        <>
+          <strong>Starting the scanner…</strong>
+          <span className="muted">It sleeps when nobody is scanning and takes about a minute to wake · {seconds}s</span>
+          <span className="muted small">Your document is read as soon as it is ready.</span>
+        </>
+      ) : (
+        <>
+          <strong>Reading the document…</strong>
+          <span className="muted">Looking for the Exit No, containers and cheque details · {seconds}s</span>
+          <span className="muted small">This usually takes under a minute.</span>
+        </>
+      )}
     </div>
   );
 }
 
-function useElapsed() {
+// Seconds since mount, restarting whenever `phase` changes.
+function useElapsed(phase) {
   const [seconds, setSeconds] = useState(0);
   useEffect(() => {
     const started = Date.now();
+    setSeconds(0);
     const id = setInterval(() => setSeconds(Math.floor((Date.now() - started) / 1000)), 1000);
     return () => clearInterval(id);
-  }, []);
+  }, [phase]);
   return seconds;
 }
 

@@ -23,10 +23,12 @@ export function Dashboard({ data, onOpen }) {
     [shipments]
   );
 
-  // Newest register rows first.
+  // Date-wise, newest first (rows from a BL sync have no Date yet, so their ETD places them).
   const rows = useMemo(() => {
     const test = FILTERS.find((f) => f.id === filter).test;
-    return (shipments || []).filter((s) => test(s) && matchesQuery(s, needle)).sort((a, b) => b.row - a.row);
+    const when = (s) => String(s.date || s.etd || "").slice(0, 10);
+    return (shipments || []).filter((s) => test(s) && matchesQuery(s, needle))
+      .sort((a, b) => when(b).localeCompare(when(a)) || b.row - a.row);
   }, [shipments, filter, needle]);
 
   return (

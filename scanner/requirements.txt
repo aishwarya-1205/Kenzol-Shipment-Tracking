@@ -3,3 +3,4 @@ fastapi==0.162.0
 python-multipart==0.0.33
 uvicorn==0.54.0
 google-cloud-storage==3.17.1
+onnxruntime==1.32.0

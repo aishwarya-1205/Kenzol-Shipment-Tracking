@@ -69,3 +69,7 @@ output/
 
 # Cloud credentials
 *-key.json
+
+# OCR fine-tuning: PaddleOCR checkout, downloaded weights, generated crops and training output
+scanner/training/PaddleOCR/
+scanner/training/work/

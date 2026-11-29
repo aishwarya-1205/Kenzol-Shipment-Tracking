@@ -7,6 +7,7 @@ the reviewer or the tracking API to fill in.
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
 from difflib import SequenceMatcher
@@ -19,7 +20,10 @@ REGISTER_COLUMNS = [
 
 DATE = re.compile(r"\b(\d{2})/(\d{2})/(\d{4})\b")
 EXIT_NO = re.compile(r"\b\d+-\d+-\d+-\d+-\d+-\d+\b")
-CONTAINER = re.compile(r"[A-Z]{4}\d{7}")
+EXIT_NO_TAIL = re.compile(r"(?<!\d)55-(\d)-(\d{2})-(\d{3,6})\b")
+# ISO 6346: a three-letter owner code, then U, J or Z (or a letter the OCR reads for U, which the check
+# digit repairs), then seven digits. "SEAL4275580", a seal number, is not a container.
+CONTAINER = re.compile(r"[A-Z]{3}[UJZOVD]\d{7}")
 LETTERS = re.compile(r"[A-Za-z]{3}")
 REFERENCE_WIDTH = 595  # the coordinates below assume an A4 page in points; other sizes are scaled
 
@@ -90,18 +94,114 @@ def container_check_digit_ok(number: str) -> bool:
     return total % 11 % 10 == int(number[10])
 
 
-def containers_from(boxes: list[Box]) -> list[str]:
-    """Container numbers in the MARKS & NUMBERS box; they may wrap across lines."""
+MARGIN_CAPTION = re.compile(r"AGENT\S*\s*USE|CLEARING\s*USE|CUSTOMS\s*BANK", re.I)
+
+
+def containers_from(boxes: list[Box], page: int = 1) -> list[str]:
+    """Container numbers in the MARKS & NUMBERS box; they may wrap across lines.
+
+    OCR sometimes reads the box's value over its label, so the label is gone; then any container
+    number on the declaration page counts (they are printed nowhere else on the form)."""
     labels = _labels(boxes, r"MARKS\s*&")
-    if not labels:
-        return []
-    label = labels[0]
-    lines = [
-        b.text for b in boxes
-        if b.page == label.page and 0 < b.top - label.top <= 24 and b.left < label.left + 40
-    ]
+    if labels:
+        label = labels[0]
+        # The box can run to three or four lines for many containers. The form's vertical margin
+        # captions ("CARRIER'S AGENT USE") sit just left of it on the same lines and must not be
+        # joined in: "...TCLU" + "CARRIER'S AGENT USE" + "7350586" reads as "TUSE7350586".
+        lines = [
+            b.text for b in boxes
+            if b.page == label.page and 0 < b.top - label.top <= 36 and label.left - 10 <= b.left < label.left + 40
+            and not MARGIN_CAPTION.search(b.text)
+        ]
+    else:
+        lines = [b.text for b in boxes if b.page == page and CONTAINER.search(b.text.replace(" ", "").upper())]
     joined = "".join(lines).replace(" ", "").upper()
     return list(dict.fromkeys(CONTAINER.findall(joined)))
+
+
+VEHICLE = re.compile(r"\bVEH\w*\.?\s*N[O0]\.?\s*[:.]?\s*(.+?)(?=\s+NEED\b|\s*;|\s*\bBIG\s+SEAL|$)", re.I)
+
+
+def vehicles_in(text: str) -> list[str]:
+    """Vehicle registrations of a truck export ("VEH NO: 18627-DXB NEED 1 BIG SEAL;"), as printed in
+    the MARKS & NUMBERS box. Several may be listed, separated by "/" or ","."""
+    match = VEHICLE.search(text)
+    if not match:
+        return []
+    plates = [re.sub(r"\s*-\s*", " ", p).strip(" .:").upper() for p in re.split(r"\s*[/,&]\s*", match.group(1))]
+    return list(dict.fromkeys(p for p in plates if re.search(r"\d{3,}", p)))
+
+
+def vehicles_from(boxes: list[Box], page: int = 1) -> list[str]:
+    for b in boxes:
+        plates = vehicles_in(b.text) if b.page == page else []
+        if plates:
+            return plates
+    return []
+
+
+def marks_from_text(text: str) -> tuple[list[str], list[str]]:
+    """Containers and vehicles in a separate, closer reading of the MARKS & NUMBERS box alone."""
+    containers = list(dict.fromkeys(CONTAINER.findall(re.sub(r"\s+", "", text).upper())))
+    vehicles = [] if containers else next((v for line in text.splitlines() for v in [vehicles_in(line)] if v), [])
+    if not containers and not vehicles:
+        # The "VEH NO:" may be cut off: "44096-DXB NEED 1 BIG SEAL;". Only truck exports ask for seals
+        # this way, so registrations ("44096-DXB") before NEED count.
+        for line in text.splitlines():
+            match = re.match(r"^\s*(.+?)\s+NEE\s*D\b", line, re.I)
+            plates = [re.sub(r"\s*-\s*", " ", p).strip(" .:").upper() for p in re.split(r"\s*[/,&]\s*", match.group(1))] if match else []
+            plates = [p for p in plates if re.fullmatch(r"\d{2,6} ?[A-Z]{2,6}|\d{2,3} [A-Z]{2,4} \d{3,6}", p)]
+            if plates:
+                vehicles = list(dict.fromkeys(plates))
+                break
+    return containers, vehicles
+
+
+def put_containers(fields: dict, containers: list[str], vehicles: list[str], note: str = "") -> None:
+    """Fill Container No and NO. OF CONTAINERS, checking each number's check digit."""
+    if vehicles:
+        # Truck exports: the register keeps the vehicle registration in the container column,
+        # written "VEHICLE NO. 18627 DXB" as in its earlier rows.
+        fields["Container No"] = {"value": ", ".join(f"VEHICLE NO. {v}" for v in vehicles),
+                                  "note": "; ".join(filter(None, ["Sent by truck: this is the vehicle registration, there is no container", note]))}
+    if containers:
+        notes, fixed = [], []
+        for number in containers:
+            if container_check_digit_ok(number):
+                fixed.append(number)
+                continue
+            repaired = repair_container(number, containers)
+            notes.append(f"read as {number}, corrected to {repaired} by its check digit" if repaired else f"check digit failed for {number}")
+            fixed.append(repaired or number)
+        fixed = list(dict.fromkeys(fixed))
+        fields["Container No"] = {"value": ", ".join(fixed), "note": "; ".join(filter(None, [("Verify: " + "; ".join(notes)) if notes else "", note]))}
+        fields["NO. OF CONTAINERS"] = {"value": len(fixed), "note": ""}
+
+
+# Letters OCR confuses in a container's owner code ("SOBU" for "SUDU").
+LOOKALIKES = {"O": "UDQC", "U": "OVD", "D": "OB", "B": "DER", "Q": "O", "C": "OG", "G": "C", "I": "LTJ",
+              "L": "I", "T": "I", "J": "I", "E": "BF", "F": "E", "V": "U", "M": "N", "N": "M", "R": "B"}
+
+
+def repair_container(number: str, others: list[str]) -> str | None:
+    """A misread owner code fixed by the check digit, when exactly one fix fits.
+
+    Up to two letters may be swapped for their lookalikes. About one code in ten passes the check
+    by chance, so a fix counts only if it is the sole candidate sharing its owner code with another
+    container on the same form; otherwise the number is left as read and flagged."""
+    code, digits = number[:4], number[4:]
+    one, two = set(), set()
+    for i, a in enumerate(code):
+        for x in LOOKALIKES.get(a, ""):
+            first = code[:i] + x + code[i + 1:]
+            one.add(first)
+            for j in range(i + 1, 4):
+                for y in LOOKALIKES.get(first[j], ""):
+                    two.add(first[:j] + y + first[j + 1:])
+    valid = lambda codes: {c + digits for c in codes if c[3] in "UJZ" and container_check_digit_ok(c + digits)}
+    owners = {o[:4] for o in others if o != number and container_check_digit_ok(o)}
+    shared = [c for c in valid(one | two) if c[:4] in owners]
+    return shared[0] if len(shared) == 1 else None
 
 
 def _iso_date(text: str) -> str | None:
@@ -129,20 +229,66 @@ def _destination(text: str) -> str:
 # Declaration types as the form prints them; anything else under DEC TYPE is a misread.
 DEC_TYPE = re.compile(r"\b(transit|import|export|re-?export|internal\s+transfer|local|temporary\s+admission)\b", re.I)
 
+DEC_TYPES = ["TRANSIT", "IMPORT", "EXPORT", "REEXPORT", "INTERNAL TRANSFER", "LOCAL", "TEMPORARY ADMISSION"]
+
+
+def _plain(text: str) -> str:
+    """Accented letters as plain ones: the OCR sometimes reads "Transit" as "Třansit"."""
+    return "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+
+
+def _dec_type(boxes: list[Box]) -> tuple[str | None, str]:
+    """The DEC TYPE box, read exactly or as the closest declaration type ("Exopot" is EXPORT)."""
+    text = field_text(boxes, r"DEC\s*TYPE", DEC_TYPE, max_gap=20)
+    if text:
+        return DEC_TYPE.search(text).group().upper(), ""
+    text = field_text(boxes, r"DEC\s*TYPE", LETTERS, max_gap=20)
+    word = _letters(_plain(text or ""))
+    if len(word) < 4:
+        return None, ""
+    score, best = max((SequenceMatcher(None, word, _letters(t)).ratio(), t) for t in DEC_TYPES)
+    if score >= 0.7:
+        return best.replace("REEXPORT", "RE-EXPORT"), f"Read as '{text}', check the document"
+    return None, ""
+
+
 # UAE exit points seen on these forms, as the form prints them. A misread exit port is matched to
 # the closest one, and the note tells the reviewer what was actually read.
 KNOWN_EXIT_PORTS = [
     "JEBEL ALI PORT", "KHOR AL FAKKAN", "HAMRIAH PORT DUBAI", "HAMRIYAH FREE ZONE", "GHUAIFAT",
-    "KHATMAT MELAHA,SHJ", "HATTA", "AL FUJAYRAH PORT", "DUBAI DRY DOCK", "MINA KHALID", "MINA RASHID",
+    "KHATMAT MELAHA,SHJ", "HATTA", "HATTA CUSTOMS", "AL FUJAYRAH PORT", "AL FUJAYRAH PORT (AIR/SEA)", "DUBAI DRY DOCK",
+    "MINA KHALID", "MINA RASHID", "KHORFAKKAN PORT", "KHATMAT MALEHA (SOHAR)",
 ]
+
+
+_letters = lambda text: re.sub(r"[^A-Z]", "", text.upper())
+
+
+def _port_letters(read: str) -> str:
+    """The letters of a misread exit port, without what the printer ran into it.
+
+    The value is often printed over its own label, so the reading starts with the EXIT of "EXIT
+    PORT" ("EXHardyabAre@Zote" for HAMRIYAH FREE ZONE) and may end with the "No." of the EXIT
+    TRANSACTION No. label below it ("EXGHHANFATCYIANFNO." for GHUAIFAT)."""
+    text = read.upper()
+    if not text.startswith("EXIT"):
+        text = re.sub(r"^E[XK]?(?=[A-Z])", "", text)
+    text = re.sub(r"[.\-\s]*N[O0]\.?$", "", text)
+    text = re.sub(r"U\.?\s*A\.?\s*E\.?$", "", text.rstrip(". "))
+    return _letters(text)
 
 
 def _exit_port(text: str) -> tuple[str, str]:
     read = _place(text)
     if read in KNOWN_EXIT_PORTS:
         return read, ""
-    best = max(KNOWN_EXIT_PORTS, key=lambda port: SequenceMatcher(None, read, port).ratio())
-    if SequenceMatcher(None, read, best).ratio() >= 0.65:
+    letters = _port_letters(read)
+    scored = sorted(((SequenceMatcher(None, letters, _letters(port)).ratio(), port) for port in KNOWN_EXIT_PORTS), reverse=True)
+    score, best = scored[0]
+    # Spellings of one place (KHOR AL FAKKAN, KHORFAKKAN PORT) share their first letters; the runner-up
+    # is the best other place, and the match counts only if it is clearly ahead of it.
+    rival = next((s for s, port in scored[1:] if _letters(port)[:4] != _letters(best)[:4]), 0)
+    if score >= 0.9 or (score >= 0.5 and score - rival >= 0.08):
         return best, f"Read as '{read}', check the document"
     return read, "Unclear on the scan, check the document"
 
@@ -214,12 +360,48 @@ def _cheque_date(boxes: list[Box], dec_date: str | None) -> tuple[str | None, st
     return None, missing
 
 
-def _receipt_amount(boxes: list[Box]) -> float | None:
-    """The amount on a separate deposit receipt page, if one was scanned with the declaration."""
-    for label in _labels(boxes, r"RECEIPT\s+FOR\s+DEPOSIT"):
+@dataclass
+class Receipt:
+    """The separate deposit receipt page, when it was scanned with the declaration."""
+    amount: float | None = None
+    cheque_date: str | None = None
+    entry: str | None = None  # "6043" from "Transit/6043": the last part of its declaration's Exit No
+
+
+def _receipt(boxes: list[Box]) -> Receipt | None:
+    label = next(iter(_labels(boxes, r"RECEIPT\s+FOR\s+DEPOSIT")), None)
+    if not label:
+        return None
+    page = [b for b in boxes if b.page == label.page]
+    receipt = Receipt()
+    receipt.amount = next((float(b.text.replace(",", "")) for b in page
+                           if 0 < b.top - label.top <= 60 and re.fullmatch(r"\d[\d,]*\.\d{2}", b.text)), None)
+    date_text = field_text(page, r"Cheq\s*Date", DATE) or (lambda b: b.text if b else None)(right_of(page, r"Cheq\s*Date", DATE))
+    receipt.cheque_date = _iso_date(date_text) if date_text else None
+    receipt.entry = next((m.group(1) for b in page for m in [re.search(r"\b(?:Transit|Import|Export|Re-?export)\s*/\s*(\d+)\b", b.text, re.I)] if m), None)
+    return receipt
+
+
+# The declaration's identity labels; a document showing none of them is something else.
+DECLARATION_LABELS = [r"DEC\s*NO", r"DEC\s*TYPE", r"Customs\s*Declaration", r"EXPORT\s*TO", r"EXIT\s*PORT", r"MARKS\s*&", r"RECEIPT\s+FOR\s+DEPOSIT"]
+
+
+def looks_like_declaration(boxes: list[Box]) -> bool:
+    return any(EXIT_NO.search(b.text) for b in boxes) or sum(bool(_labels(boxes, label)) for label in DECLARATION_LABELS) >= 2
+
+
+def _dec_date(boxes: list[Box]) -> str | None:
+    """The DEC DATE box. OCR often garbles its label ("D�C DATE"), so after the label, a date
+    printed on the header line beside DEC NO. (the box to its left) counts too."""
+    text = field_text(boxes, r"D.?C\s*DATE", DATE)
+    if text:
+        return _iso_date(text)
+    dec_no = next(iter(_labels(boxes, r"^DEC\s*NO")), None)
+    if dec_no:
         for b in boxes:
-            if b.page == label.page and 0 < b.top - label.top <= 60 and re.fullmatch(r"\d[\d,]*\.\d{2}", b.text):
-                return float(b.text.replace(",", ""))
+            if b.page == dec_no.page and b.right <= dec_no.left + 4 and b.left > dec_no.left - 140 and -6 <= b.top - dec_no.top <= 18:
+                if DATE.search(b.text):
+                    return _iso_date(b.text)
     return None
 
 
@@ -231,46 +413,86 @@ def map_to_register(document) -> dict[str, dict]:
     def put(column: str, value, note: str = "") -> None:
         fields[column] = {"value": value, "note": note}
 
-    exit_no = next((m.group() for b in boxes for m in [EXIT_NO.search(b.text)] if m), None)
-    put("Exit No", exit_no)
+    if not looks_like_declaration(boxes):
+        put("Exit No", None, "This does not look like a customs declaration or deposit receipt. Check that the right file was chosen.")
+        return fields
 
-    date_text = field_text(boxes, r"DEC\s*DATE", DATE)
-    put("Date", _iso_date(date_text) if date_text else None)
+    exit_box = next((b for b in boxes if EXIT_NO.search(b.text)), None)
+    exit_no = EXIT_NO.search(exit_box.text).group() if exit_box else None
+    put("Exit No", exit_no, "" if exit_no else "Could not be read; type it from the DEC NO. box")
+    if not exit_no:
+        # Printed over its label, "DEC NO. 1-1-55-2-26-27583" reads as "DEC1N9-55-2-26-27583". Every
+        # Exit No on these forms starts 1-1-55-, so the rest is enough.
+        loose = next(((b, m) for b in boxes for m in [EXIT_NO_TAIL.search(b.text)] if m), None)
+        if loose:
+            exit_box, match = loose
+            exit_no = f"1-1-55-{match.group(1)}-{match.group(2)}-{match.group(3)}"
+            put("Exit No", exit_no, f"Read as '{match.group()}' over its label, check the document")
+    page = exit_box.page if exit_box else min((b.page for b in boxes), default=1)
 
-    type_text = field_text(boxes, r"DEC\s*TYPE", DEC_TYPE, max_gap=20)
-    put("TYPE", DEC_TYPE.search(type_text).group().upper() if type_text else None)
+    put("Date", _dec_date(boxes))
+
+    put("TYPE", *_dec_type(boxes))
 
     consignee = field_text(boxes, r"EXPORT\s*TO")
     put("CONSIGNEE NAME", re.sub(r"\s*\(\s*\)\s*$", "", consignee) if consignee else None)
 
     # The register records where the goods leave the UAE, which is the exit port on a transit form.
-    exit_port = field_text(boxes, r"EXIT\s*PORT", max_gap=30)
+    # OCR misreads the label too ("EXIT POAT"). Failing that, the exit port is the only place in the
+    # lower half of the form written as "<place>/U.A.E.".
+    exit_port = field_text(boxes, r"EXIT\s*P[O0Q]\w{1,3}\b(?!\s*TRANS)", max_gap=30)
+    unlabelled = None if exit_port else next(
+        (b.text for b in boxes if b.page == page and b.top > 500 and re.search(r"/\s*U\.?\s*A\.?\s*E", b.text, re.I)), None)
     if exit_port:
         put("point of loading", *_exit_port(exit_port))
+    elif unlabelled:
+        port, note = _exit_port(unlabelled)
+        put("point of loading", port, note or "The EXIT PORT label was not readable; check this is the exit port")
     else:
         loading = field_text(boxes, r"PORT\s*OF\s*LOADING")
         put("point of loading", _place(loading) if loading else None, "No exit port on the form; this is the port of loading" if loading else "")
 
     # "DESTTION" and similar misreads of the label are common.
     destination = field_text(boxes, r"\bDEST\w{0,4}ION\b")
-    put("Destination", _destination(destination) if destination else None)
+    if destination:
+        put("Destination", _destination(destination))
+    else:
+        # When the DESTINATION box is unreadable, the port of discharge (usually the same place) stands in.
+        discharge = field_text(boxes, r"PORT\s*OF\s*DISCH\w*")
+        put("Destination", _destination(discharge) if discharge else None,
+            "Not readable on the scan; this is the port of discharge, check the document" if discharge
+            else "Could not be read; type it from the DESTINATION box")
 
-    containers = containers_from(boxes)
-    if containers:
-        bad = [c for c in containers if not container_check_digit_ok(c)]
-        put("Container No", ", ".join(containers), f"Check digit failed, verify: {', '.join(bad)}" if bad else "")
-        put("NO. OF CONTAINERS", len(containers))
+    containers = containers_from(boxes, page)
+    vehicles = [] if containers else vehicles_from(boxes, page)
+    put_containers(fields, containers, vehicles)
+
+    receipt = _receipt(boxes)
 
     # The number is either its own box after the label, or read into the label box ("CHEQUE No. 22456").
+    # The declaration itself rarely prints it: it is on the deposit receipt ("Cheq No. 004644").
     cheque = right_of(boxes, r"CHEQ\s*NO", re.compile(r"^\d{4,}$"))
     merged = next((m.group(1) for b in _labels(boxes, r"^CHEQUE\s*N") for m in [re.match(r"^CHEQUE\s*N[o0]?\W*\s*(\d{4,})$", b.text, re.I)] if m), None)
     number = cheque.text if cheque else merged
     # Stored as a number without leading zeros, matching the register (004598 -> 4598).
-    put("CHEQUE NUMBER", int(number) if number else None)
-    put("CHEQUE DATE", *_cheque_date(boxes, fields["Date"]["value"]))
+    put("CHEQUE NUMBER", int(number) if number else None,
+        "" if number else "Not printed on the declaration; it is on the deposit receipt" + ("" if receipt else ", which was not scanned with it"))
+
+    cheque_date, cheque_note = _cheque_date(boxes, fields["Date"]["value"])
+    if receipt and receipt.cheque_date:
+        if not cheque_date:
+            cheque_date, cheque_note = receipt.cheque_date, "From the deposit receipt"
+        elif receipt.cheque_date != cheque_date:
+            cheque_note = f"Declaration says {cheque_date}, receipt says {receipt.cheque_date}, check the document"
+    put("CHEQUE DATE", cheque_date, cheque_note)
+
+    if not fields["Date"]["value"] and cheque_date:
+        put("Date", cheque_date, "The declaration date could not be read; this is the cheque date (usually the same day), check the document")
+    elif not fields["Date"]["value"]:
+        fields["Date"]["note"] = "Could not be read; type it from the DEC DATE box"
 
     deposit_amount, deposit_note = _deposit(boxes)
-    receipt_amount = _receipt_amount(boxes)
+    receipt_amount = receipt.amount if receipt else None
     if deposit_amount is not None and receipt_amount is not None and deposit_amount != receipt_amount:
         put("CHEQUE AMOUNT", deposit_amount, f"Declaration says {deposit_amount:g}, receipt says {receipt_amount:g}")
     elif deposit_amount is not None:
@@ -280,6 +502,12 @@ def map_to_register(document) -> dict[str, dict]:
     else:
         put("CHEQUE AMOUNT", None, deposit_note)
 
-    if not containers and _labels(boxes, r"VEH\s*NO"):
-        fields["Container No"]["note"] = "Sent by truck, no container number on the form"
+    # A receipt scanned with the wrong declaration.
+    if receipt and receipt.entry and exit_no and receipt.entry.lstrip("0") != exit_no.rsplit("-", 1)[-1].lstrip("0"):
+        mismatch = f"The deposit receipt is for declaration {receipt.entry}, not {exit_no}; check the pages belong together"
+        for column in ("CHEQUE NUMBER", "CHEQUE AMOUNT"):
+            fields[column]["note"] = mismatch
+
+    if not containers and not vehicles and _labels(boxes, r"VEH\w*\.?\s*N[O0]"):
+        fields["Container No"]["note"] = "Sent by truck, but the vehicle number could not be read; type it from MARKS & NUMBERS"
     return fields

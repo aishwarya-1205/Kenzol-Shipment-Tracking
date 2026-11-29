@@ -46,6 +46,17 @@ const GROUPS = [
 ];
 
 const COLUMNS_KEY = "kenzol-register-columns";
+const SORT_KEY = "kenzol-register-sort";
+const ROW_ORDER = "\u0000row"; // sort key for "recently added" (row number)
+const DEFAULT_SORT = { key: "Date", dir: -1 }; // date-wise, newest first
+
+// The order menu above the table; any column heading also sorts.
+const ORDERS = [
+  { id: "date-desc", label: "Date: newest first", sort: { key: "Date", dir: -1 } },
+  { id: "date-asc", label: "Date: oldest first", sort: { key: "Date", dir: 1 } },
+  { id: "row-desc", label: "Recently added first", sort: { key: ROW_ORDER, dir: -1 } },
+  { id: "row-asc", label: "Recently added last", sort: { key: ROW_ORDER, dir: 1 } }
+];
 const BLANK = "\u0000blank";
 const FILLED = "\u0000filled";
 const PICK_LIMIT = 15; // columns with this many distinct values or fewer get a dropdown filter
@@ -65,7 +76,9 @@ function displayText(key, value) {
   return String(value).replace(/\s+/g, " ").trim();
 }
 
-function sortValue(key, value) {
+// Rows added by a BL sync have no declaration Date yet; their sailing date (ETD) places them instead.
+function sortValue(key, value, values) {
+  if (key === "Date" && isBlankValue(value) && values) return sortValue("VESSEL ETD", values["VESSEL ETD"]);
   if (isBlankValue(value)) return null;
   const kind = metaOf(key).kind;
   if (kind === "date") return isoOf(value) ?? String(value);
@@ -238,7 +251,15 @@ export function RegisterView({ excel, onReload, onSync, onDelete, onUndoDelete, 
   const { data, loading, error } = excel;
   const [query, setQuery] = useState("");
   const [filters, setFilters] = useState({});
-  const [sort, setSort] = useState(null); // { key, dir: 1 | -1 }; null = newest row first
+  const [sort, setSortState] = useState(() => {
+    const saved = readStorage(SORT_KEY, DEFAULT_SORT);
+    return saved && typeof saved.key === "string" && (saved.dir === 1 || saved.dir === -1) ? saved : DEFAULT_SORT;
+  }); // { key, dir: 1 | -1 }, remembered per browser
+  const setSort = (next) => setSortState((prev) => {
+    const value = typeof next === "function" ? next(prev) : next;
+    writeStorage(SORT_KEY, value);
+    return value;
+  });
   const [limit, setLimit] = useState(PAGE);
   const [panelRow, setPanelRow] = useState(null);
   const [showSync, setShowSync] = useState(false);
@@ -307,23 +328,27 @@ export function RegisterView({ excel, onReload, onSync, onDelete, onUndoDelete, 
       }
       return true;
     });
-    if (!sort) return out.sort((a, b) => b.row.row - a.row.row);
+    if (sort.key === ROW_ORDER || !available.includes(sort.key)) return out.sort((a, b) => (a.row.row - b.row.row) * (sort.key === ROW_ORDER ? sort.dir : -1));
     return out.sort((a, b) => {
-      const x = sortValue(sort.key, a.row.values[sort.key]);
-      const y = sortValue(sort.key, b.row.values[sort.key]);
+      const x = sortValue(sort.key, a.row.values[sort.key], a.row.values);
+      const y = sortValue(sort.key, b.row.values[sort.key], b.row.values);
       if (x === null && y === null) return b.row.row - a.row.row;
       if (x === null) return 1; // blanks last either way
       if (y === null) return -1;
       return (x < y ? -1 : x > y ? 1 : 0) * sort.dir || b.row.row - a.row.row;
     });
-  }, [prepared, needle, deferredFilters, options, sort]);
+  }, [prepared, needle, deferredFilters, options, sort, available]);
 
   useEffect(() => setLimit(PAGE), [needle, deferredFilters, sort]);
 
   const activeFilters = Object.values(filters).filter((v) => v !== "" && v !== undefined).length;
   const total = rows.reduce((sum, p) => sum + (typeof p.row.values["CHEQUE AMOUNT"] === "number" ? p.row.values["CHEQUE AMOUNT"] : 0), 0);
   const setFilter = (key, value) => setFilters((prev) => ({ ...prev, [key]: value }));
-  const cycleSort = (key) => setSort((prev) => (!prev || prev.key !== key ? { key, dir: 1 } : prev.dir === 1 ? { key, dir: -1 } : null));
+  // A heading click sorts by that column, then flips between ascending and descending.
+  const cycleSort = (key) => setSort((prev) => (prev.key !== key ? { key, dir: key === "Date" ? -1 : 1 } : { key, dir: -prev.dir }));
+  const orderId = ORDERS.find((o) => o.sort.key === sort.key && o.sort.dir === sort.dir)?.id ?? "";
+  const sortLabel = sort.key === ROW_ORDER ? (sort.dir === -1 ? "recently added first" : "recently added last")
+    : `${metaOf(sort.key).label}, ${sort.dir === 1 ? (metaOf(sort.key).kind === "date" ? "oldest first" : "ascending") : (metaOf(sort.key).kind === "date" ? "newest first" : "descending")}`;
 
   const position = panelRow === null ? -1 : rows.findIndex((p) => p.row.row === panelRow);
   const move = useCallback((step) => {
@@ -380,10 +405,10 @@ export function RegisterView({ excel, onReload, onSync, onDelete, onUndoDelete, 
             if (canSync && (await onSync(syncBl.trim().replace(/\s+/g, ""), syncCarrier))) setSyncBl("");
           }}
         >
-          <input className="input mono" value={syncBl} onChange={(event) => setSyncBl(event.target.value)} placeholder="BL number to sync from the carrier" aria-label="BL number to sync" autoComplete="off" spellCheck="false" autoFocus />
+          <input className="input mono" value={syncBl} onChange={(event) => setSyncBl(event.target.value)} placeholder="BL or container number to sync from the carrier" aria-label="BL or container number to sync" autoComplete="off" spellCheck="false" autoFocus />
           <CarrierSelect id="sync-carrier" value={syncCarrier} onChange={setSyncCarrier} />
           <button type="submit" className="btn btn-primary" disabled={!canSync}>{savingExcel && <Spinner />} {savingExcel ? "Syncing…" : "Sync"}</button>
-          <span className="hint muted">Writes the carrier, containers, ports and vessel dates to every row of that BL, or adds a new row.</span>
+          <span className="hint muted">A BL writes the carrier and vessel dates to every row of that BL; containers and ports fill only rows that have none, so a declaration keeps its own. A container number (e.g. SUDU7520214) updates the rows holding that container, filling the BL if the carrier gives it. Either adds a new row if none match.</span>
         </form>
       )}
 
@@ -397,6 +422,13 @@ export function RegisterView({ excel, onReload, onSync, onDelete, onUndoDelete, 
               {activeFilters > 0 && (
                 <button className="btn" onClick={() => setFilters({})}><FunnelSimple size={15} /> Clear {activeFilters} {activeFilters === 1 ? "filter" : "filters"}</button>
               )}
+              <label className="order-pick">
+                <span className="muted">Order</span>
+                <select className="input input-sm" value={orderId} onChange={(event) => { const o = ORDERS.find((x) => x.id === event.target.value); if (o) setSort(o.sort); }} aria-label="Order rows">
+                  {!orderId && <option value="">{sortLabel}</option>}
+                  {ORDERS.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
+                </select>
+              </label>
               <ColumnPicker available={available} visible={visible} onChange={chooseColumns} />
             </div>
           </div>
@@ -477,7 +509,7 @@ export function RegisterView({ excel, onReload, onSync, onDelete, onUndoDelete, 
               )}
             </div>
             <div className="table-foot">
-              <span>{rows.length} of {data.totalRecords} rows{sort ? ` · sorted by ${metaOf(sort.key).label}` : " · newest first"} · click a row for every detail</span>
+              <span>{rows.length} of {data.totalRecords} rows · {sortLabel} · click a row for every detail</span>
               {total > 0 && <span>Cheque amounts: <strong>{formatAmount(total)}</strong></span>}
             </div>
           </div>

@@ -76,7 +76,7 @@ export function NotificationHistory({ version, onChanged, onOpenRow }) {
       </div>
 
       {!items && !notice && <ShipLoader size="sm" label="Loading history…" />}
-      {items && SECTIONS.map((section) => {
+      {items && <div className="history-columns">{SECTIONS.map((section) => {
         const list = shown.filter((item) => item.kind === section.kind);
         const refund = section.kind === "refund";
         return (
@@ -169,7 +169,7 @@ export function NotificationHistory({ version, onChanged, onOpenRow }) {
             </div>
           </section>
         );
-      })}
+      })}</div>}
     </section>
   );
 }

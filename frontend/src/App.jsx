@@ -275,7 +275,10 @@ function Shell({ user, onUserChange, onSignOut }) {
       setHighlightRows(payload.rowsUpdated || []);
       setNotice({
         type: "success",
-        title: payload.action === "created" ? `BL ${bl} added to the register` : `Register updated for BL ${bl}`,
+        title: (() => {
+          const what = /^[A-Z]{3}[UJZ]\d{7}$/i.test(bl) ? `Container ${bl.toUpperCase()}` : `BL ${bl}`;
+          return payload.action === "created" ? `${what} added to the register` : `Register updated for ${what}`;
+        })(),
         text: `Row ${(payload.rowsUpdated || []).join(", ")}${payload.fieldsUpdated?.length ? ` · ${payload.fieldsUpdated.join(", ")}` : ""}`
       });
       await Promise.all([loadShipments(), loadNotifications(), loadExcel()]);
