@@ -1,0 +1,8 @@
+# What `gcloud run deploy --source scanner` leaves out of the upload: the image only needs the files
+# the Dockerfile copies. training/ holds gigabytes of OCR fine-tuning data (crops of customer documents).
+.gcloudignore
+.venv/
+__pycache__/
+*.pyc
+training/
+evaluate.py
