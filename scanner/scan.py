@@ -25,6 +25,7 @@ from register_fields import (
     REFERENCE_WIDTH, _destination, container_check_digit_ok, looks_like_declaration, map_to_register, marks_from_text,
     put_containers, read_boxes,
 )
+import zones
 
 SUPPORTED_SUFFIXES = {".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
 
@@ -125,19 +126,33 @@ def read_region(converter: DocumentConverter, path: Path, page: int, area: tuple
 
 def reread_marks(converter: DocumentConverter, path: Path, boxes, fields: dict) -> None:
     """A second, closer read of the MARKS & NUMBERS box when the first found no containers or vehicle,
-    or a container number that fails its check digit.
+    a container number that fails its check digit, or a vehicle line that did not read cleanly.
 
-    Full-page OCR sometimes misses the box's small print altogether, or only reads the seal numbers
-    under it; read alone and enlarged it comes out whole ("EITU1348988/EITU1136696 NEED2 BIG SEAL")."""
+    Full-page OCR sometimes misses the box's small print altogether, only reads the seal numbers
+    under it, or runs the next box into it; read alone and enlarged it comes out whole
+    ("EITU1348988/EITU1136696 NEED2 BIG SEAL")."""
     current = fields["Container No"]
-    if current["value"] and "check digit failed" not in current["note"]:
+    doubtful_vehicle = "check the vehicle number" in current["note"]
+    if current["value"] and "check digit failed" not in current["note"] and not doubtful_vehicle:
         return
     label = next((b for b in boxes if re.search(r"MARKS\s*&", b.text, re.I)), None)
-    if not label:
-        return
-    text = read_region(converter, path, label.page, (label.left - 6, label.top + 6, label.left + 178, label.top + 62))
+    if label:
+        area = (label.left - 6, label.top + 6, label.left + 178, label.top + 62)
+    else:
+        # A long vehicle line can be printed over the label; the box then starts at that line.
+        label = next((b for b in boxes if doubtful_vehicle and re.search(r"\bVEH\w*\.?\s*N[O0]", b.text, re.I)), None)
+        if not label:
+            return
+        area = (label.left - 4, label.top - 4, label.left + 182, label.top + 52)
+    text = read_region(converter, path, label.page, area)
     containers, vehicles = marks_from_text(text or "")
     if not containers and not vehicles:
+        return
+    if doubtful_vehicle:
+        # marks_from_text returns vehicles only from a line that read cleanly; keep the first reading
+        # if the closer one found fewer of them.
+        if vehicles and len(vehicles) >= current["value"].count("VEHICLE NO."):
+            put_containers(fields, [], vehicles, "Read on a second, closer look at the MARKS & NUMBERS box, check the document")
         return
     if current["value"] and not (containers and len(containers) >= len(re.findall(r"[A-Z]{4}\d{7}", current["value"]))
                                  and all(container_check_digit_ok(c) for c in containers)):
@@ -145,12 +160,37 @@ def reread_marks(converter: DocumentConverter, path: Path, boxes, fields: dict) 
     put_containers(fields, containers, vehicles, "Read on a second, closer look at the MARKS & NUMBERS box, check the document")
 
 
+def ocr_reader(converter: DocumentConverter):
+    """The converter's own RapidOCR engine, so field areas are read with the same models."""
+    for pipeline in converter.initialized_pipelines.values():
+        reader = getattr(getattr(pipeline, "ocr_model", None), "reader", None)
+        if reader is not None:
+            return reader
+    return None
+
+
+def read_zones(converter: DocumentConverter, path: Path, boxes) -> dict | None:
+    """The fields read from their places on the form (see zones.AREAS), with
+    the printed form taken out (see zones.py). None if the page could not be lined up with the form;
+    the readings found beside the labels then stand alone."""
+    try:
+        reader = ocr_reader(converter)
+        fits = [(fit, page) for page in sorted({b.page for b in boxes}) for fit in [zones.align(boxes, page)] if fit]
+        if not reader or not fits:
+            return None
+        alignment, page = max(fits, key=lambda f: f[0].anchors)
+        image, _ = page_image(path, page)
+        return zones.read_all(zones.ZoneReader(reader, image, alignment, zones.AREAS))
+    except Exception:  # a second reading is a bonus; never let it fail the scan
+        return None
+
+
 def extract(converter: DocumentConverter, path: Path) -> dict:
     """Convert one file and return everything the callers need."""
     document = converter.convert(path).document
     boxes = read_boxes(document)
     declaration = looks_like_declaration(boxes)
-    register = map_to_register(document)
+    register = map_to_register(document, read_zones(converter, path, boxes) if declaration else None)
     if declaration:
         reread_destination(converter, path, boxes, register)
         reread_marks(converter, path, boxes, register)
