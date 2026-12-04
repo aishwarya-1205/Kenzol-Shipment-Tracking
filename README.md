@@ -159,6 +159,22 @@ gcloud run deploy kenzol-scanner --source scanner --region $REGION `
 - After a quiet spell the service scales to zero, and a new instance takes about a minute to start (it loads the models and runs one warm-up conversion before it opens its port, so the first scan is not slower than the rest). A scan sent straight to a sleeping scanner used to run past the time Cloudflare keeps a request open, so it failed and only a second attempt worked. The Scan page now wakes the scanner when it opens (`GET /api/scan/ready`, which waits on the scanner's `/health`) and, if it is still starting when a file is chosen, shows "Starting the scanner…" and uploads once it answers. Setting `--min-instances 1` removes the wait altogether, at the cost of keeping one instance running all the time.
 - Costs: Cloud Run normally stays within the free tier; the ~3–4 GB image in Artifact Registry is roughly $0.30 a month; document storage in me-central1 is about $0.02–0.03 per GB a month.
 
+### Second reading with Gemini
+
+Values printed over their blue form labels can defeat the local OCR. The scanner therefore also sends each upload to Gemini (`gemini-3.5-flash` on Vertex AI, see [scanner/gemini.py](scanner/gemini.py)), which reads the page image itself. Gemini runs while the local OCR does, so it adds no waiting. Its answer is used only for columns the scanner left blank or flagged for checking: where the two agree, the note says so; where they differ, Gemini's value is shown and stays flagged. A column the scanner read confidently is never changed. Measure any change with `scanner/evaluate.py`.
+
+The uploaded pages go to Google (Vertex AI does not train on them). The model is not offered in me-central1, so the scanner calls it at the `global` location. One-time setup:
+
+```powershell
+gcloud services enable aiplatform.googleapis.com --project $PROJECT
+gcloud projects add-iam-policy-binding $PROJECT --member="serviceAccount:$SA" --role=roles/aiplatform.user --condition=None
+```
+
+- Settings (environment variables on the service): `GEMINI_MODEL` (default `gemini-3.5-flash`), `GEMINI_THINKING` (default `low`), `GEMINI_LOCATION` (default `global`), `GEMINI_PROJECT` (default: the service's own project), `GEMINI_DISABLED=1` to turn the second reading off.
+- If Gemini is slow, unreachable or not permitted, the scan still completes with the scanner's own readings.
+- Running the scanner locally, it uses Application Default Credentials (`gcloud auth application-default login`), or failing those the signed-in gcloud user.
+- Cost: about 1,700 input and 1,700 output tokens per document, a fraction of a US cent each.
+
 ### Scanned documents
 
 Each document that scans successfully is kept in the private bucket `gs://kenzol-documents-745294756799` (me-central1, uniform access, public access prevented), named `scans/<sha256><ext>` so a repeat scan is stored once. The scanner writes with its Cloud Run identity; a storage failure never fails the scan. The `documents` table lists each file (name, who scanned it and when, pages, size, Exit No, and the row once saved), and **Scan document → Documents** shows them in month folders plus "Not saved to the register".

@@ -24,7 +24,7 @@ WORKDIR /home/user/app
 COPY --chown=user requirements.txt .
 RUN pip install --no-cache-dir --user --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt
 
-COPY --chown=user app.py scan.py register_fields.py backup.py ./
+COPY --chown=user app.py scan.py register_fields.py zones.py gemini.py backup.py ./
 RUN python -c "from scan import build_converter; build_converter()"
 
 # Cloud Run tells the container which port to listen on through PORT.

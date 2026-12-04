@@ -15,6 +15,7 @@ import json
 import re
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from docling.datamodel.base_models import InputFormat
@@ -25,6 +26,7 @@ from register_fields import (
     REFERENCE_WIDTH, _destination, container_check_digit_ok, looks_like_declaration, map_to_register, marks_from_text,
     put_containers, read_boxes,
 )
+import gemini
 import zones
 
 SUPPORTED_SUFFIXES = {".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
@@ -82,8 +84,21 @@ def page_image(path: Path, page_no: int, scale: float = 4.0):
     """One page of the upload as an image, at `scale` times its size in points."""
     if path.suffix.lower() == ".pdf":
         import pypdfium2
-        page = pypdfium2.PdfDocument(str(path))[page_no - 1]
-        return page.render(scale=scale).to_pil(), page.get_size()[0] * scale
+        from docling.utils.locks import pypdfium2_lock
+        # pdfium is not thread-safe and Docling uses it from its own threads: hold Docling's lock and
+        # close the document here, rather than leaving the garbage collector to free it later in the
+        # middle of Docling's work (that crashed the process with an access violation).
+        with pypdfium2_lock:
+            document = pypdfium2.PdfDocument(str(path))
+            try:
+                page = document[page_no - 1]
+                bitmap = page.render(scale=scale)
+                image, width = bitmap.to_pil().copy(), page.get_size()[0] * scale  # copy: the bitmap is freed next
+                bitmap.close()
+                page.close()
+            finally:
+                document.close()
+        return image, width
     from PIL import Image
     image = Image.open(path)
     image.seek(page_no - 1)
@@ -185,8 +200,25 @@ def read_zones(converter: DocumentConverter, path: Path, boxes) -> dict | None:
         return None
 
 
+# Gemini reads each upload while the local OCR runs, so its answer is ready when it is needed.
+_second_reader = ThreadPoolExecutor(max_workers=4)
+
+
+def second_reading(future, register: dict) -> None:
+    """Settle the columns the scanner left blank or flagged with Gemini's reading (gemini.py)."""
+    if future is None or not gemini.doubtful(register):
+        return
+    try:
+        read = future.result(timeout=90)
+    except Exception:  # slow or unreachable: the scanner's own readings stand
+        return
+    if read:
+        gemini.reconcile(register, read)
+
+
 def extract(converter: DocumentConverter, path: Path) -> dict:
     """Convert one file and return everything the callers need."""
+    future = _second_reader.submit(gemini.read_declaration, path) if gemini.enabled() else None
     document = converter.convert(path).document
     boxes = read_boxes(document)
     declaration = looks_like_declaration(boxes)
@@ -194,6 +226,7 @@ def extract(converter: DocumentConverter, path: Path) -> dict:
     if declaration:
         reread_destination(converter, path, boxes, register)
         reread_marks(converter, path, boxes, register)
+        second_reading(future, register)
     return {
         "filename": path.name,
         "pages": document.num_pages(),
