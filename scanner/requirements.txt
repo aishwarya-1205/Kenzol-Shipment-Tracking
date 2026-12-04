@@ -5,3 +5,5 @@ uvicorn==0.54.0
 google-cloud-storage==3.17.1
 onnxruntime==1.32.0
 google-genai==3.7.0
+# 1.46 renamed its logging API and made get_logger keyword-only; FastAPI 0.162 then fails every request.
+opentelemetry-api==1.45.2
