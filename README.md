@@ -149,11 +149,11 @@ gcloud projects add-iam-policy-binding $PROJECT --member="serviceAccount:$SA" --
 # Build and deploy (about 15 minutes); run again to deploy code changes
 gcloud run deploy kenzol-scanner --source scanner --region $REGION `
   --memory 4Gi --cpu 2 --cpu-boost --concurrency 4 --min-instances 0 --max-instances 1 --timeout 900 `
-  --set-secrets SCANNER_API_KEY=scanner-api-key:latest --update-env-vars DOCUMENTS_BUCKET=kenzol-documents-745294756799 `
+  --update-secrets SCANNER_API_KEY=scanner-api-key:latest --update-env-vars DOCUMENTS_BUCKET=kenzol-documents-745294756799 `
   --allow-unauthenticated
 ```
 
-- `--allow-unauthenticated` only opens the URL; every scan still needs the `x-scanner-key` header. `--max-instances 1` caps the cost.
+- `--allow-unauthenticated` only opens the URL; every scan still needs the `x-scanner-key` header. `--max-instances 1` caps the cost. Use `--update-secrets`, not `--set-secrets`: the service also has the backup's `CF_API_TOKEN` secret, which `--set-secrets` would remove.
 - The service URL answers `/health` with `{"status":"ok"}`. Point the Worker at it: `npx wrangler secret put SCANNER_URL` (the URL) and `gcloud secrets versions access latest --secret scanner-api-key --project $PROJECT | npx wrangler secret put SCANNER_API_KEY`.
 - A deploy is live only when it prints `Service [...] revision [...] has been deployed`. Until then scans go to the previous revision; check with `gcloud run revisions list --service kenzol-scanner --region me-central1`.
 - After a quiet spell the service scales to zero, and a new instance takes about a minute to start (it loads the models and runs one warm-up conversion before it opens its port, so the first scan is not slower than the rest). A scan sent straight to a sleeping scanner used to run past the time Cloudflare keeps a request open, so it failed and only a second attempt worked. The Scan page now wakes the scanner when it opens (`GET /api/scan/ready`, which waits on the scanner's `/health`) and, if it is still starting when a file is chosen, shows "Starting the scanner…" and uploads once it answers. Setting `--min-instances 1` removes the wait altogether, at the cost of keeping one instance running all the time.
