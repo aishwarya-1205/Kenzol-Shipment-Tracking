@@ -26,7 +26,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from register_fields import (
-    EXIT_NO, REGISTER_COLUMNS, _destination, _exit_port, _zone_date, _zone_type, marks_from_text, put_containers,
+    EXIT_NO, REGISTER_COLUMNS, _destination, consignee_name, _exit_port, _zone_date, _zone_type, marks_from_text, put_containers,
 )
 
 MIME_TYPES = {".pdf": "application/pdf", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
@@ -41,7 +41,9 @@ for a value that is not on the pages. Never guess a value from the form's labels
 - dec_no: the DEC NO. (like 1-1-55-7-26-5098)
 - dec_date: the DEC DATE, as typed (like 15/10/2026)
 - dec_type: the DEC TYPE (like Transit or Export)
-- export_to: the consignee's name in the EXPORT TO box (the name only, without its address)
+- export_to: the name in the EXPORT TO box (the name only, without its address); null if the box is empty
+- consignee_exporter: the company name in the CONSIGNEE/EXPORTERS box (box 6), with its code in brackets if
+  one follows it; not the AGENT name printed in the box below it
 - marks_and_numbers: the whole MARKS & NUMBERS box, line by line, joined with newlines
 - port_of_discharge, destination, exit_port: the text in those boxes (like Douala/CAMAROON)
 - deposit_amount: the amount on the DEPOSIT line of the deposit section on the declaration, as a number
@@ -53,7 +55,7 @@ for a value that is not on the pages. Never guess a value from the form's labels
 SCHEMA = {
     "type": "OBJECT",
     "properties": {name: {"type": kind, "nullable": True} for name, kind in [
-        ("dec_no", "STRING"), ("dec_date", "STRING"), ("dec_type", "STRING"), ("export_to", "STRING"),
+        ("dec_no", "STRING"), ("dec_date", "STRING"), ("dec_type", "STRING"), ("export_to", "STRING"), ("consignee_exporter", "STRING"),
         ("marks_and_numbers", "STRING"), ("port_of_discharge", "STRING"), ("destination", "STRING"),
         ("exit_port", "STRING"), ("deposit_amount", "NUMBER"), ("cheque_no", "STRING"),
         ("cheque_date", "STRING"), ("receipt_amount", "NUMBER"),
@@ -135,7 +137,9 @@ def register_from_gemini(read: dict) -> dict[str, dict]:
     put("Exit No", exit_no.group() if exit_no else None)
     put("Date", _zone_date(text("dec_date")))
     put("TYPE", _zone_type(text("dec_type"))[0])
-    put("CONSIGNEE NAME", re.sub(r"\s*\(\s*\)\s*$", "", re.sub(r"\s+", " ", text("export_to"))) or None)
+    # On an import declaration the consignee is in CONSIGNEE/EXPORTERS; EXPORT TO is empty.
+    name = text("consignee_exporter") if fields["TYPE"]["value"] == "IMPORT" else text("export_to")
+    put("CONSIGNEE NAME", consignee_name(name))
     containers, vehicles = marks_from_text(text("marks_and_numbers"))
     put_containers(fields, containers, vehicles)
     # The form prints the exit port as "<place>/U.A.E."; printed over its label, Gemini has given a
@@ -148,8 +152,9 @@ def register_from_gemini(read: dict) -> dict[str, dict]:
     cheque = re.sub(r"\D", "", text("cheque_no"))
     put("CHEQUE NUMBER", int(cheque) if cheque else None)
     put("CHEQUE DATE", _zone_date(text("cheque_date")))
-    amount = _number(read.get("deposit_amount"))
-    put("CHEQUE AMOUNT", amount if amount is not None else _number(read.get("receipt_amount")))
+    # As the scanner does (register_fields): the register keeps the deposit receipt's amount.
+    amount = _number(read.get("receipt_amount"))
+    put("CHEQUE AMOUNT", amount if amount is not None else _number(read.get("deposit_amount")))
     return fields
 
 

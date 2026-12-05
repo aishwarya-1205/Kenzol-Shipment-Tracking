@@ -64,7 +64,12 @@ ANCHORS = {
 }
 
 # Field areas on the reference scan: (left, top, right, bottom).
-CONSIGNEE_AREA = (155, 172, 434, 197)  # a long name runs on past its box
+CONSIGNEE_AREA = (155, 172, 434, 197)  # EXPORT TO; a long name runs on past its box
+# CONSIGNEE/EXPORTERS: the exporter on a transit or export form, but the consignee on an import one,
+# whose EXPORT TO box is empty. It ends above the AGENT label, whose value is often printed over it.
+# It is read on its own (see read_all): put into the stacked image with the others, it changed how
+# they read ("MEDU5872647" came out as "MEDU58/2647").
+IMPORTER_AREA = (155, 104, 434, 127)
 MARKS_AREA = (14, 200, 198, 240)
 DEPOSIT_AREA = (30, 643, 152, 712)
 TYPE_AREA = (160, 66, 285, 93)
@@ -262,10 +267,10 @@ def deposit_amount(zone: ZoneReader) -> tuple[float | None, str]:
     return None, ""
 
 
-def consignee(zone: ZoneReader) -> str | None:
-    """The EXPORT TO box: the consignee's name, joined if it wraps onto a second line."""
-    text = " ".join(zone.text(CONSIGNEE_AREA).splitlines()).strip()
-    text = re.sub(r"^EXPORT\s*TO\b[\s:.]*", "", text, flags=re.I)  # grey scans keep the label
+def consignee(zone: ZoneReader, area=None, label: str = r"^EXPORT\s*TO\b") -> str | None:
+    """A name box (EXPORT TO, or CONSIGNEE/EXPORTERS): the name, joined if it wraps onto a second line."""
+    text = " ".join(zone.text(area or CONSIGNEE_AREA).splitlines()).strip()
+    text = re.sub(label + r"[\s:.]*", "", text, flags=re.I)  # grey scans keep the label
     words = re.sub(r"\s*\(\s*\)\s*$", "", text).split()
     # Specks and form marks read at the end of the box (" /", " 1"); a "(P2072)" code stays.
     while words and not words[-1].startswith("(") and len(re.findall(r"[A-Za-z]", words[-1])) < 2:
@@ -279,9 +284,9 @@ def marks(zone: ZoneReader) -> str:
     return zone.text(MARKS_AREA)
 
 
-def read_all(zone: ZoneReader) -> dict:
-    """Every field area's reading, as map_to_register takes it."""
-    return {
+def read_all(zone: ZoneReader, importer: ZoneReader | None = None) -> dict:
+    """Every field area's reading, as map_to_register takes it. importer reads IMPORTER_AREA alone."""
+    found = {
         "consignee": consignee(zone),
         "marks": marks(zone),
         "deposit": deposit_amount(zone),
@@ -291,3 +296,6 @@ def read_all(zone: ZoneReader) -> dict:
         "destination": zone.text(DESTINATION_AREA),
         "exit_port": zone.text(EXIT_PORT_AREA),
     }
+    if importer is not None:
+        found["importer"] = consignee(importer, IMPORTER_AREA, r"^CONSIGNEE\s*/?\s*EXPORTERS?\b")
+    return found

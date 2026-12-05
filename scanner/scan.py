@@ -195,7 +195,8 @@ def read_zones(converter: DocumentConverter, path: Path, boxes) -> dict | None:
             return None
         alignment, page = max(fits, key=lambda f: f[0].anchors)
         image, _ = page_image(path, page)
-        return zones.read_all(zones.ZoneReader(reader, image, alignment, zones.AREAS))
+        return zones.read_all(zones.ZoneReader(reader, image, alignment, zones.AREAS),
+                              zones.ZoneReader(reader, image, alignment, [zones.IMPORTER_AREA]))
     except Exception:  # a second reading is a bonus; never let it fail the scan
         return None
 

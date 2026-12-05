@@ -54,18 +54,22 @@ def _labels(boxes: list[Box], label: str) -> list[Box]:
     return [b for b in boxes if pattern.search(b.text)]
 
 
-def below(boxes: list[Box], label: str, value: re.Pattern = LETTERS, max_gap: float = 26) -> Box | None:
-    """The nearest box under a label, sharing its column, whose text looks like the value."""
+def below(boxes: list[Box], label: str, value: re.Pattern = LETTERS, max_gap: float = 26, own_box: bool = False) -> Box | None:
+    """The nearest box under a label, sharing its column, whose text looks like the value.
+
+    With own_box, the value must also start inside the label's box: an empty box otherwise takes
+    the next box's text, as the EXPORT TO box of an import declaration took the MARKS & NUMBERS
+    line beside and below it ("VEH NO. 46339-DXB DEPOSIT FOR DUTY...")."""
     candidates = [
         b for a in _labels(boxes, label) for b in boxes
         if b.page == a.page and 0 < b.top - a.top <= max_gap
-        and b.left < a.right + 40 and b.right > a.left
+        and b.left < a.right + 40 and b.right > a.left and (not own_box or b.left >= a.left - 20)
         and not re.search(label, b.text, re.I) and value.search(b.text)
     ]
     return min(candidates, key=lambda b: b.top) if candidates else None
 
 
-def field_text(boxes: list[Box], label: str, value: re.Pattern = LETTERS, max_gap: float = 26) -> str | None:
+def field_text(boxes: list[Box], label: str, value: re.Pattern = LETTERS, max_gap: float = 26, own_box: bool = False) -> str | None:
     """The value printed under a label. OCR sometimes reads the label and its value as one box
     ("DEC DATE 27/10/2026", "EXIT PORT GHUAIFAT/U.A.E."), so text after the label counts too."""
     pattern = re.compile(label, re.I)
@@ -73,7 +77,7 @@ def field_text(boxes: list[Box], label: str, value: re.Pattern = LETTERS, max_ga
         rest = box.text[pattern.search(box.text).end():].strip(" :.-")
         if rest and value.search(rest):
             return rest
-    found = below(boxes, label, value, max_gap)
+    found = below(boxes, label, value, max_gap, own_box)
     return found.text if found else None
 
 
@@ -271,10 +275,40 @@ def _place(text: str) -> str:
     return text.split("/")[0].strip().upper()
 
 
+UAE = re.compile(r"^U\.?\s*A\.?\s*E\.?$", re.I)
+# Spellings the forms use for places in the UAE, and the register's name for each.
+UAE_SPELLINGS = [
+    (r"\bF\.?\s*Z(ONE)?\b\.?", "FREE ZONE"),       # "JEBEL ALI F.ZONE"
+    (r"\bJEBELALI\b", "JEBEL ALI"),
+    (r"\bUMM\s*AL\s*Q\w*N\b", "UMM AL QUWAIN"),   # Qaiwain, Quwain, Quaiwain
+]
+
+
+def _uae_place(place: str) -> str:
+    """A place in the UAE as the register names it: 'Jebelali F.Zone' -> 'JEBEL ALI FREE ZONE'."""
+    place = re.sub(r"\s+", " ", place.upper()).strip()
+    for spelling, name in UAE_SPELLINGS:
+        place = re.sub(spelling, name, place)
+    return place
+
+
 def _destination(text: str) -> str:
-    """'Douala/CAMAROON' -> 'Douala (CAMAROON)', as the register writes it."""
+    """'Douala/CAMAROON' -> 'Douala (CAMAROON)', as the register writes it; a place in the UAE
+    by its name alone ('Umm al Qaiwain/U.A.E.' -> 'UMM AL QUWAIN')."""
     city, _, country = text.partition("/")
+    if UAE.match(country.strip()):
+        return _uae_place(city)
     return f"{city.strip()} ({country.strip().upper()})" if country.strip() else city.strip()
+
+
+def consignee_name(name: str | None) -> str | None:
+    """The consignee's name as the register keeps it: without a customs code in brackets after it
+    ('PANOL INDUSTRIES RMC FZE. (P2072)' -> 'PANOL INDUSTRIES RMC FZE.'). The code is often misread,
+    and the name alone finds the company."""
+    if not name:
+        return name
+    name = re.sub(r"(\s*\([^()]*\d[^()]*\)|\s*\(\s*\))+\s*$", "", re.sub(r"\s+", " ", name)).strip()
+    return name or None
 
 
 # Declaration types as the form prints them; anything else under DEC TYPE is a misread.
@@ -538,14 +572,18 @@ def register_from_boxes(boxes: list[Box], zone: dict | None = None) -> dict[str,
 
     put("TYPE", *_dec_type(boxes))
 
-    consignee = field_text(boxes, r"EXPORT\s*TO")
-    consignee = re.sub(r"\s*\(\s*\)\s*$", "", consignee) if consignee else None
+    # The consignee is the EXPORT TO box on a transit or export declaration. On an import one that
+    # box is empty and the consignee is in CONSIGNEE/EXPORTERS (which on the others is the exporter).
+    importing = fields["TYPE"]["value"] == "IMPORT"
+    label, zone_key, box = (r"CONSIGNEE\s*/\s*EXPORT\w*", "importer", "CONSIGNEE/EXPORTERS") if importing else (r"EXPORT\s*TO", "consignee", "EXPORT TO")
+    consignee = field_text(boxes, label, own_box=True)
+    consignee = consignee_name(consignee)
     # Read beside its label the name comes out cleaner; the form's own area stands in when the
     # value was printed over the label and that reading failed.
-    if consignee or not zone.get("consignee"):
-        put("CONSIGNEE NAME", consignee)
+    if consignee or not zone.get(zone_key):
+        put("CONSIGNEE NAME", consignee, "" if consignee else f"Could not be read; type it from the {box} box")
     else:
-        put("CONSIGNEE NAME", zone["consignee"], "Printed over its label; read from the EXPORT TO box, check the document")
+        put("CONSIGNEE NAME", consignee_name(zone[zone_key]), f"Printed over its label; read from the {box} box, check the document")
 
     # The register records where the goods leave the UAE, which is the exit port on a transit form.
     # OCR misreads the label too ("EXIT POAT"). Failing that, the exit port is the only place in the
@@ -640,12 +678,15 @@ def register_from_boxes(boxes: list[Box], zone: dict | None = None) -> dict[str,
             zone_note = f"Read as {zone_amount:g} here and {deposit_amount:g} beside its label, check the document"
         deposit_amount, deposit_note = zone_amount, zone_note
     receipt_amount = receipt.amount if receipt else None
+    # The register keeps what the deposit receipt says: on all 45 labelled documents with a receipt
+    # the two agreed, and where a declaration's DEPOSIT line differs (28576 against a receipt and
+    # register of 14200) the receipt was right.
     if deposit_amount is not None and receipt_amount is not None and deposit_amount != receipt_amount:
-        put("CHEQUE AMOUNT", deposit_amount, f"Declaration says {deposit_amount:g}, receipt says {receipt_amount:g}")
+        put("CHEQUE AMOUNT", receipt_amount, f"From the deposit receipt; the declaration says {deposit_amount:g}, check the document")
+    elif receipt_amount is not None:
+        put("CHEQUE AMOUNT", receipt_amount, deposit_note if deposit_amount is not None else "From the deposit receipt; not readable on the declaration")
     elif deposit_amount is not None:
         put("CHEQUE AMOUNT", deposit_amount, deposit_note)
-    elif receipt_amount is not None:
-        put("CHEQUE AMOUNT", receipt_amount, "From the deposit receipt; not readable on the declaration")
     else:
         put("CHEQUE AMOUNT", None, deposit_note)
 
