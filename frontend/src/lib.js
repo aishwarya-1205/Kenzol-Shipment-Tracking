@@ -145,3 +145,8 @@ export function readStorage(key, fallback) {
 export function writeStorage(key, value) {
   try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* storage unavailable */ }
 }
+
+// The order teams (the server's TEAMS). An admin may do every team's steps.
+export const TEAM_LABELS = { sales: "Sales", accounts: "Accounts", purchase: "Purchase", production: "Production", dispatch: "Dispatch" };
+export const inTeam = (user, team) => user?.role === "admin" || (user?.teams || []).includes(team);
+export const accessLabel = (user) => (user.role === "admin" ? "Admin" : (user.teams || []).map((t) => TEAM_LABELS[t] || t).join(", ") || "No team");

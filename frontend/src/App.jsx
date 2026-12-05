@@ -1,27 +1,29 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { BellRinging, Database, FileMagnifyingGlass, Key, List, MagnifyingGlass, ShieldCheck, SidebarSimple, SignOut, SquaresFour, UsersThree } from "@phosphor-icons/react";
+import { BellRinging, ClipboardText, Database, FileMagnifyingGlass, Key, List, MagnifyingGlass, ShieldCheck, SidebarSimple, SignOut, SquaresFour, UsersThree } from "@phosphor-icons/react";
 import { ShipmentDrawer } from "./components.jsx";
 import { EntryForm } from "./EntryForm.jsx";
 import { LoginPage, PasswordForm } from "./Login.jsx";
 import { NotificationBell } from "./Notifications.jsx";
-import { CATEGORIES, apiRequest, readStorage, writeStorage } from "./lib.js";
+import { CATEGORIES, accessLabel, apiRequest, inTeam, readStorage, writeStorage } from "./lib.js";
 import { AdminView } from "./views/Admin.jsx";
 import { AgentsView } from "./views/Agents.jsx";
 import { Dashboard } from "./views/Dashboard.jsx";
 import { NotificationHistory } from "./views/NotificationHistory.jsx";
+import { OrdersView, waitingForMe } from "./views/Orders.jsx";
 import { RegisterView } from "./views/Register.jsx";
 import { ScanView } from "./views/Scan.jsx";
 import { TrackView } from "./views/Track.jsx";
 import { ShipLoader } from "./Animations.jsx";
+import "./orders.css";
 
 const RECENT_KEY = "kenzol-recent";
 const SIDEBAR_KEY = "kenzol-sidebar-collapsed";
 const NOTIFICATION_CHECK_MS = 60 * 60 * 1000;
 const SYNC_CHECK_MS = 15 * 1000; // how quickly one person sees another's change
 
-const VIEWS = ["dashboard", "track", "agents", "register", "scan", "notifications", "admin"];
+const VIEWS = ["dashboard", "orders", "track", "agents", "register", "scan", "notifications", "admin"];
 
-// Routes live in the hash: #dashboard, #track, #track/export, #agents, #register, #scan, #scan/documents, #notifications, #admin/users.
+// Routes live in the hash: #dashboard, #orders, #track, #track/export, #agents, #register, #scan, #scan/documents, #notifications, #admin/users.
 function parseRoute(hash = window.location.hash) {
   const [view, sub = ""] = hash.replace(/^#/, "").split("/");
   if (!VIEWS.includes(view)) return { view: "dashboard", sub: "" };
@@ -30,11 +32,12 @@ function parseRoute(hash = window.location.hash) {
   return { view, sub: view === "track" && CATEGORIES.some((c) => c.id === sub) ? sub : "" };
 }
 
-function Sidebar({ route, onNavigate, collapsed: collapsedSetting, onToggle, mobileOpen, onCloseMobile, isAdmin }) {
+function Sidebar({ route, onNavigate, collapsed: collapsedSetting, onToggle, mobileOpen, onCloseMobile, isAdmin, ordersWaiting }) {
   // The mobile menu always opens full width.
   const collapsed = collapsedSetting && !mobileOpen;
   const items = [
     { view: "dashboard", label: "Dashboard", icon: SquaresFour },
+    { view: "orders", label: "Orders", icon: ClipboardText, count: ordersWaiting },
     { view: "track", label: "Track shipment", icon: MagnifyingGlass, children: CATEGORIES },
     { view: "agents", label: "Shipping agents", icon: UsersThree },
     { view: "register", label: "Register", icon: Database },
@@ -52,7 +55,7 @@ function Sidebar({ route, onNavigate, collapsed: collapsedSetting, onToggle, mob
           </button>
         </div>
         <nav className="nav" aria-label="Main">
-          {items.map(({ view, label, icon: Icon, children }) => {
+          {items.map(({ view, label, icon: Icon, children, count }) => {
             const active = route.view === view;
             return (
               <div key={view}>
@@ -64,6 +67,7 @@ function Sidebar({ route, onNavigate, collapsed: collapsedSetting, onToggle, mob
                 >
                   <Icon size={18} weight={active ? "fill" : "regular"} />
                   <span className="nav-text">{label}</span>
+                  {count > 0 && <span className="nav-count" title={`${count} waiting for you`}>{count}</span>}
                 </button>
                 {children && !collapsed && (
                   <div className="nav-sub">
@@ -128,6 +132,7 @@ function Shell({ user, onUserChange, onSignOut }) {
 
   const [shipments, setShipments] = useState({ data: null, error: "" });
   const [notifications, setNotifications] = useState(null);
+  const [orders, setOrders] = useState({ data: null, error: "" });
   const [drawerRow, setDrawerRow] = useState(null);
   const [entryForm, setEntryForm] = useState(null); // { row: null } to add, { row: n } to edit
   const [changingPassword, setChangingPassword] = useState(false);
@@ -173,6 +178,14 @@ function Shell({ user, onUserChange, onSignOut }) {
     try { setNotifications(await apiRequest("/api/notifications")); } catch { /* retried later */ }
   }, []);
 
+  const loadOrders = useCallback(async () => {
+    try {
+      setOrders({ data: await apiRequest("/api/orders"), error: "" });
+    } catch (err) {
+      setOrders((prev) => ({ ...prev, error: err.message }));
+    }
+  }, []);
+
   const loadExcel = useCallback(async () => {
     const id = ++excelRequest.current; // ignore stale responses when reloads overlap
     setExcel((prev) => ({ ...prev, loading: true, error: "" }));
@@ -186,15 +199,16 @@ function Shell({ user, onUserChange, onSignOut }) {
   }, []);
 
   const reloadAll = useCallback(async () => {
-    await Promise.all([loadShipments(), loadNotifications(), route.view === "register" ? loadExcel() : null]);
-  }, [loadShipments, loadNotifications, loadExcel, route.view]);
+    await Promise.all([loadShipments(), loadNotifications(), loadOrders(), route.view === "register" ? loadExcel() : null]);
+  }, [loadShipments, loadNotifications, loadOrders, loadExcel, route.view]);
 
   useEffect(() => {
     loadShipments();
     loadNotifications();
+    loadOrders();
     const id = setInterval(loadNotifications, NOTIFICATION_CHECK_MS);
     return () => clearInterval(id);
-  }, [loadShipments, loadNotifications]);
+  }, [loadShipments, loadNotifications, loadOrders]);
 
   useEffect(() => { if (route.view === "register") loadExcel(); }, [route.view, loadExcel]);
 
@@ -347,6 +361,7 @@ function Shell({ user, onUserChange, onSignOut }) {
         mobileOpen={mobileNav}
         onCloseMobile={() => setMobileNav(false)}
         isAdmin={isAdmin}
+        ordersWaiting={waitingForMe(orders.data).length}
       />
 
       <div className="main">
@@ -357,9 +372,9 @@ function Shell({ user, onUserChange, onSignOut }) {
             {healthState && healthState !== "ok" && <span className={`health health-${healthState}`}>{healthText}</span>}
             {healthState === "ok" && <span className="health-dot" title={healthText} aria-label={healthText} />}
             <NotificationBell data={notifications} onChanged={reloadAll} onOpenRow={openRow} onHistory={() => navigate("notifications")} />
-            <span className="topbar-user" title={isAdmin ? "Admin" : "Standard user"}>
+            <span className="topbar-user" title={accessLabel(user)}>
               {user.displayName}
-              <small className="muted">{isAdmin ? "Admin" : "User"}</small>
+              <small className="muted">{accessLabel(user)}</small>
             </span>
             <button className="icon-btn" onClick={() => setChangingPassword(true)} aria-label="Change password" title="Change password"><Key size={16} /></button>
             <button className="icon-btn" onClick={onSignOut} aria-label="Sign out" title="Sign out"><SignOut size={16} /></button>
@@ -371,6 +386,7 @@ function Shell({ user, onUserChange, onSignOut }) {
             <p className="form-error">Could not load the register: {shipments.error}</p>
           )}
           {route.view === "dashboard" && <Dashboard data={shipments.data} onOpen={openRow} />}
+          {route.view === "orders" && <OrdersView data={orders.data} error={orders.error} user={user} onReload={reloadAll} onOpenRow={openRow} />}
           {route.view === "track" && (
             <TrackView category={route.sub} onCategory={(sub) => navigate("track", sub)} data={shipments.data} onOpen={openRow} onTrack={trackFromList} track={track} />
           )}
@@ -402,7 +418,7 @@ function Shell({ user, onUserChange, onSignOut }) {
       </div>
 
       {drawerShipment && <ShipmentDrawer shipment={drawerShipment} onClose={closeDrawer} onSaved={reloadAll} onTrack={trackFromList} onEdit={(row) => { setDrawerRow(null); setEntryForm({ row }); }} />}
-      {entryForm && <EntryForm row={entryForm.row} onClose={() => setEntryForm(null)} onSaved={entrySaved} />}
+      {entryForm && <EntryForm canEditEst={inTeam(user, "sales")} row={entryForm.row} onClose={() => setEntryForm(null)} onSaved={entrySaved} />}
       {changingPassword && (
         <div className="modal-backdrop">
           <div className="modal modal-sm auth-modal" role="dialog" aria-modal="true" aria-label="Change password">

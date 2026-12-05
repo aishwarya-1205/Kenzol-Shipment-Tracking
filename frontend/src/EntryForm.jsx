@@ -35,7 +35,7 @@ function toInput(field, value) {
   return /^\d{4}-\d{2}-\d{2}/.test(text) ? text.slice(0, 10) : "";
 }
 
-export function EntryForm({ row, onClose, onSaved }) {
+export function EntryForm({ row, onClose, onSaved, canEditEst }) {
   const editing = row !== null && row !== undefined;
   const [agents, setAgents] = useState([]);
   const [original, setOriginal] = useState(null);
@@ -124,7 +124,9 @@ export function EntryForm({ row, onClose, onSaved }) {
             <div className="entry-grid">
               {FIELDS.map((field) => {
                 const value = values[field.column] ?? "";
-                const common = { value, onChange: (event) => set(field.column, event.target.value) };
+                // Only Sales sets the EST number: it starts an order (see the Orders page).
+                const locked = field.column === "EST NUMBER" && !canEditEst;
+                const common = { value, onChange: (event) => set(field.column, event.target.value), disabled: locked, title: locked ? "Only Sales can set the EST number" : undefined };
                 return (
                   <label key={field.column} className={`form-field ${field.wide ? "is-wide" : ""}`}>
                     <span>{field.label}</span>

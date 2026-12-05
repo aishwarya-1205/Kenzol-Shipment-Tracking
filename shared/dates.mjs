@@ -3,7 +3,10 @@
 // ("22/09/2026", "9-11-2026", "28/11/26", "'08/09/2026"), and some cells are real
 // Excel dates. Everything is stored and compared as "YYYY-MM-DD".
 
-export const DATE_COLUMNS = ["Date", "VESSEL ETD", "VESSEL ETA", "CHEQUE DATE"];
+export const DATE_COLUMNS = [
+  "Date", "VESSEL ETD", "VESSEL ETA", "CHEQUE DATE",
+  "PM ORDERED DATE", "PM EXPECTED DATE", "PM RECEIVED DATE", "PRODUCTION EXPECTED DATE", "PRODUCTION ACTUAL DATE",
+];
 
 const pad = (n) => String(n).padStart(2, "0");
 

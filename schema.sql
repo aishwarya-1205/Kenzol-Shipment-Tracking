@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS users (
   display_name  TEXT NOT NULL,
   password_hash TEXT NOT NULL,
   role          TEXT NOT NULL CHECK (role IN ('admin', 'user')),
+  teams         TEXT NOT NULL DEFAULT '',   -- for role 'user': comma-separated teams (sales, accounts, ...)
   active        INTEGER NOT NULL DEFAULT 1,
   must_change   INTEGER NOT NULL DEFAULT 1,
   created_at    TEXT NOT NULL
@@ -95,3 +96,11 @@ CREATE TABLE IF NOT EXISTS documents (
   rownum       INTEGER
 );
 CREATE INDEX IF NOT EXISTS documents_scanned_at ON documents(scanned_at);
+
+-- Register rows raised as orders on the Orders page (EST number first). Only these follow the
+-- order steps; older rows that happen to have an EST number do not.
+CREATE TABLE IF NOT EXISTS orders (
+  rownum    INTEGER PRIMARY KEY,
+  raised_at TEXT NOT NULL,
+  raised_by TEXT NOT NULL
+);

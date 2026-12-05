@@ -101,7 +101,8 @@ export function ScanView({ onSaved, onOpenRegister, sub, onSub, version, onOpenR
       const payload = await apiRequest("/api/scan", { method: "POST", body });
       awakeAt = Date.now();
       const review = initialReview(payload);
-      setResult(payload);
+      // Kept so the scan's own match comes back if an EST typed meanwhile is cleared again.
+      setResult({ ...payload, scanMatch: { existing: payload.existing, linked: payload.linked } });
       setValues(review.values);
       setSelected(review.selected);
       setCopyVoyage(true);
@@ -129,24 +130,29 @@ export function ScanView({ onSaved, onOpenRegister, sub, onSub, version, onOpenR
   }
 
   // A typed Exit No (or containers and date) may already be in the register: look it up as the
-  // person types, so the review shows the current row just as it does after a scan.
+  // person types, so the review shows the current row just as it does after a scan. An EST number
+  // typed on a scanned document finds its order the same way, so the declaration joins that row.
   const manual = Boolean(result?.manual);
-  const matchKey = manual ? JSON.stringify([asText(values["Exit No"]), asText(values["Container No"]), asText(values["Date"])]) : "";
+  const typedEst = asText(values["EST NUMBER"]);
+  const matchKey = manual || typedEst ? JSON.stringify([asText(values["Exit No"]), asText(values["Container No"]), asText(values["Date"]), typedEst]) : "";
   useEffect(() => {
-    if (!manual) return undefined;
-    const [exitNo, containers, date] = JSON.parse(matchKey);
-    if (!exitNo && !containers) {
-      setResult((prev) => (prev?.manual ? { ...prev, existing: null, linked: null } : prev));
+    if (!matchKey) {
+      setResult((prev) => (prev && !prev.manual && prev.scanMatch ? { ...prev, existing: prev.scanMatch.existing, linked: prev.scanMatch.linked } : prev));
+      return undefined;
+    }
+    const [exitNo, containers, date, est] = JSON.parse(matchKey);
+    if (!exitNo && !containers && !est) {
+      setResult((prev) => (prev ? { ...prev, existing: null, linked: null } : prev));
       return undefined;
     }
     let live = true;
     const timer = setTimeout(() => {
-      apiRequest("/api/scan/match", { method: "POST", body: JSON.stringify({ exitNo, containers, date }) })
-        .then((match) => { if (live) setResult((prev) => (prev?.manual ? { ...prev, existing: match.existing, linked: match.linked } : prev)); })
+      apiRequest("/api/scan/match", { method: "POST", body: JSON.stringify({ exitNo, containers, date, est }) })
+        .then((match) => { if (live) setResult((prev) => (prev ? { ...prev, existing: match.existing, linked: match.linked } : prev)); })
         .catch(() => {});
     }, 400);
     return () => { live = false; clearTimeout(timer); };
-  }, [manual, matchKey]);
+  }, [matchKey]);
 
   function edit(column, value) {
     setValues((prev) => ({ ...prev, [column]: value }));
@@ -190,6 +196,7 @@ export function ScanView({ onSaved, onOpenRegister, sub, onSub, version, onOpenR
           // The server re-checks the match with these, and refuses if the target row has changed.
           containers: values["Container No"] ?? "",
           date: values["Date"] ?? "",
+          est: values["EST NUMBER"] ?? "",
           expectRow: existing?.rownum ?? null,
           copyFrom: linked && copyVoyage ? linked.rownum : null,
           documentId: result.documentId ?? null,
@@ -264,6 +271,7 @@ export function ScanView({ onSaved, onOpenRegister, sub, onSub, version, onOpenR
             {manual ? "Entered by hand. Type the Exit No first: if it is already in the register, that row is shown beside your values." : <>{result.filename}, {result.pages} {result.pages === 1 ? "page" : "pages"}.</>}{" "}
             {!existing && (!manual || exitNo) && "No register row has this Exit No or these containers, so saving adds a new row."}
             {existing?.how === "exit" && `Exit No already in the register at row ${existing.rownum}. Tick a value to replace what is there.`}
+            {existing?.how === "est" && `Row ${existing.rownum} is the order with this EST number, so this document is saved there, with its Exit No. Tick a value to replace what is there.`}
             {existing?.how === "container" && `Row ${existing.rownum} has the same containers and no Exit No yet, so this document is saved there, with its Exit No. Tick a value to replace what is there.`}
           </p>
           {linked && (

@@ -52,7 +52,19 @@ Check what is set with `npx wrangler secret list`. In `.env`, each name should a
 
 ## Users and roles
 
-Everyone signs in. Standard users can add and edit entries, update statuses, sync BLs and scan documents. Admins can also delete and restore rows, manage users and the Agent Master list, and read the activity log.
+Everyone signs in. Each person is either an admin or a member of one or more teams, ticked on **Admin → Users**:
+
+| Team | Enters on an order |
+|---|---|
+| Sales | Raises the EST number (starts the order) |
+| Accounts | Invoice number |
+| Purchase | PM ordered and expected dates, then the PM received date |
+| Production | Expected, then actual production date |
+| Dispatch | PL number |
+
+An order goes through these steps strictly in that order: the **Orders** page shows each person the orders waiting for their team, and the server refuses a step whose earlier steps are not done, or a step entered by another team ([worker/index.ts](worker/index.ts), `ORDER_STEPS`). The values are columns of the order's register row, so a declaration scanned later joins the same row when its EST number is typed on the scan page. Only orders raised on the Orders page follow the steps; older rows with an EST number do not. Only Sales can set or change an EST number anywhere.
+
+Everyone can also add and edit entries, update statuses, sync BLs and scan documents. Admins can do every team's steps, delete and restore rows, manage users and the Agent Master list, and read the activity log.
 
 The first admin comes from a secret:
 
@@ -80,6 +92,8 @@ If wrangler says the compatibility date is newer than its runtime, add `--compat
 
 ```powershell
 npm run db:schema   # only when schema.sql gained tables; it never drops or changes existing ones
+# a change to an existing table comes as a file in migrations/: run each new one once, before deploying
+#   npx wrangler d1 execute kenzol --remote --file=migrations/2026-12-05-order-teams.sql
 npm run build       # builds frontend/dist
 npm run deploy      # wrangler deploy
 ```

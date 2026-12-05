@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Notice, SearchField } from "../components.jsx";
-import { apiRequest, timeAgo } from "../lib.js";
+import { TEAM_LABELS, apiRequest, timeAgo } from "../lib.js";
 import { ShipLoader } from "../Animations.jsx";
 
 const post = (url, body) => apiRequest(url, { method: "POST", body: JSON.stringify(body) });
@@ -14,9 +14,30 @@ export const ADMIN_TABS = [
 
 /* ---------- Users ---------- */
 
+const TEAM_IDS = Object.keys(TEAM_LABELS);
+const EMPTY_USER = { username: "", displayName: "", role: "user", teams: [], password: "" };
+
+// Admin, or the teams a person belongs to (several allowed). An admin may do every team's steps.
+function AccessPicker({ role, teams, onChange, disabled, name }) {
+  const admin = role === "admin";
+  const toggle = (team) => onChange({ role, teams: teams.includes(team) ? teams.filter((t) => t !== team) : TEAM_IDS.filter((t) => t === team || teams.includes(t)) });
+  return (
+    <div className="access-picker" role="group" aria-label={`Access for ${name}`}>
+      <label className="check"><input type="checkbox" checked={admin} disabled={disabled} onChange={() => onChange({ role: admin ? "user" : "admin", teams })} /><span>Admin</span></label>
+      {/* Teams stay editable for an admin, so their teams are ready if they stop being one. */}
+      {TEAM_IDS.map((team) => (
+        <label key={team} className={`check ${admin ? "is-muted" : ""}`} title={admin ? "As an admin they can do every team's steps anyway" : undefined}>
+          <input type="checkbox" checked={teams.includes(team)} disabled={disabled} onChange={() => toggle(team)} />
+          <span>{TEAM_LABELS[team]}</span>
+        </label>
+      ))}
+    </div>
+  );
+}
+
 function UsersTab({ currentUser }) {
   const [users, setUsers] = useState(null);
-  const [form, setForm] = useState({ username: "", displayName: "", role: "user", password: "" });
+  const [form, setForm] = useState(EMPTY_USER);
   const [notice, setNotice] = useState(null);
   const [busy, setBusy] = useState(false);
 
@@ -42,7 +63,7 @@ function UsersTab({ currentUser }) {
   async function add(event) {
     event.preventDefault();
     if (await run(() => post("/api/users", form), `Added ${form.username}. They choose their own password when they first sign in.`)) {
-      setForm({ username: "", displayName: "", role: "user", password: "" });
+      setForm(EMPTY_USER);
     }
   }
 
@@ -61,14 +82,13 @@ function UsersTab({ currentUser }) {
         <div className="admin-form-row">
           <label className="form-field"><span>Username</span><input value={form.username} onChange={set("username")} autoComplete="off" required /></label>
           <label className="form-field"><span>Full name</span><input value={form.displayName} onChange={set("displayName")} autoComplete="off" /></label>
-          <label className="form-field"><span>Role</span>
-            <select value={form.role} onChange={set("role")}>
-              <option value="user">Standard user</option>
-              <option value="admin">Admin</option>
-            </select>
-          </label>
           <label className="form-field"><span>Temporary password</span><input type="text" value={form.password} onChange={set("password")} autoComplete="off" minLength={10} required /></label>
-          <button type="submit" className="btn btn-primary" disabled={busy}>Add user</button>
+        </div>
+        <div className="admin-form-row">
+          <div className="form-field"><span>Access</span>
+            <AccessPicker name="the new user" role={form.role} teams={form.teams} disabled={busy} onChange={(access) => setForm((prev) => ({ ...prev, ...access }))} />
+          </div>
+          <button type="submit" className="btn btn-primary" disabled={busy || (form.role !== "admin" && !form.teams.length)}>Add user</button>
         </div>
       </form>
 
@@ -77,17 +97,21 @@ function UsersTab({ currentUser }) {
         <div className="table-wrap">
           <div className="table-scroll">
             <table className="table">
-              <thead><tr><th>Username</th><th>Name</th><th>Role</th><th>Status</th><th aria-label="Actions" /></tr></thead>
+              <thead><tr><th>Username</th><th>Name</th><th>Access</th><th>Status</th><th aria-label="Actions" /></tr></thead>
               <tbody>
                 {users.map((user) => (
                   <tr key={user.id}>
                     <td className="mono">{user.username}{user.id === currentUser.id && <span className="muted"> (you)</span>}</td>
                     <td>{user.displayName}</td>
                     <td>
-                      <select aria-label={`Role for ${user.username}`} value={user.role} disabled={busy} onChange={(event) => run(() => post("/api/users/update", { id: user.id, role: event.target.value }), `Role updated for ${user.username}.`)}>
-                        <option value="user">Standard user</option>
-                        <option value="admin">Admin</option>
-                      </select>
+                      <AccessPicker
+                        name={user.username}
+                        role={user.role}
+                        teams={user.teams}
+                        disabled={busy}
+                        onChange={(access) => run(() => post("/api/users/update", { id: user.id, ...access }), `Access updated for ${user.username}.`)}
+                      />
+                      {user.role !== "admin" && !user.teams.length && <small className="text-accent">No team yet: tick at least one.</small>}
                     </td>
                     <td><span className={`badge ${user.active ? "badge-ok" : ""}`}>{user.active ? "Active" : "Disabled"}</span></td>
                     <td className="cell-action">
@@ -103,7 +127,11 @@ function UsersTab({ currentUser }) {
           </div>
         </div>
       )}
-      <p className="hint muted">Standard users can add and edit entries, update statuses, sync BLs and scan documents. Only admins can delete rows, manage users and agents, and see this page.</p>
+      <p className="hint muted">
+        Everyone can add and edit register entries, update statuses, sync BLs and scan documents. On an order, each team enters only its own step, in this order:
+        Sales raises the EST number, Accounts enters the invoice number, Purchase the PM ordered, expected and received dates, Production the expected and actual production dates, and Dispatch the PL number.
+        A person can be in several teams. Admins can do every step, delete rows, manage users and agents, and see this page.
+      </p>
     </>
   );
 }

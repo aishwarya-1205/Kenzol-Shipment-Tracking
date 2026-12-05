@@ -979,6 +979,7 @@ const EXPORT_ORDER = [
   "Date", "Exit No", "TYPE", "EST NUMBER", "CONSIGNEE NAME", "Agent Name",
   "BL NUMBER", "Shipping Line", "point of loading", "Destination", "VESSEL ETD", "VESSEL ETA", "NO. OF CONTAINERS", "Container No",
   "CHEQUE NUMBER", "CHEQUE AMOUNT", "CHEQUE DATE", "REFUND STATUS", "PAYMENT STATUS", "TELEX STATUS",
+  "INVOICE NUMBER", "PM ORDERED DATE", "PM EXPECTED DATE", "PM RECEIVED DATE", "PRODUCTION EXPECTED DATE", "PRODUCTION ACTUAL DATE", "PL NUMBER",
 ];
 // Column widths in characters. Long text wraps inside its own column: without that, Excel lets it
 // run over the empty cells beside it and a value reads as if it belonged to the next columns.
@@ -987,6 +988,8 @@ const EXPORT_WIDTH: Record<string, number> = {
   "bl number": 22, "shipping line": 16, "point of loading": 24, "destination": 26, "vessel etd": 12, "vessel eta": 12,
   "no. of containers": 11, "container no": 30, "cheque number": 12, "cheque amount": 14, "cheque date": 12,
   "refund status": 12, "payment status": 12, "telex status": 12,
+  "invoice number": 16, "pm ordered date": 12, "pm expected date": 12, "pm received date": 12,
+  "production expected date": 12, "production actual date": 12, "pl number": 16,
 };
 const AMOUNT_COLUMNS = new Set(["cheque amount"]);
 
@@ -1132,17 +1135,18 @@ const SHIPPING_COLUMNS = ["BL NUMBER", "Shipping Line", "VESSEL ETD", "VESSEL ET
 const CONTAINER_LINK_DAYS = 60;
 
 type ScanMatch = {
-  target: { rownum: number; data: any; how: "exit" | "container" } | null;
+  target: { rownum: number; data: any; how: "exit" | "est" | "container" } | null;
   linked: { rownum: number; exitNo: string; shared: string[]; values: Record<string, any> } | null;
 };
 
 // Which register row a scanned document belongs to:
 //   1. the row with the same Exit No;
-//   2. otherwise a row with no Exit No yet that holds the same containers (e.g. added by a BL sync);
-//   3. otherwise a new row.
+//   2. otherwise the row with the same EST number (an order raised before its declaration);
+//   3. otherwise a row with no Exit No yet that holds the same containers (e.g. added by a BL sync);
+//   4. otherwise a new row.
 // Separately, a nearby row with the same containers and a BL lends its BL, line, ETD and ETA to
 // any of those the target is missing, so the exit is tracked and reminded with its voyage.
-function matchScan(rows: RowRec[], headers: string[], exitNo: string, containers: any, date: any): ScanMatch {
+function matchScan(rows: RowRec[], headers: string[], exitNo: string, containers: any, date: any, est: any = ""): ScanMatch {
   const hm = headerMapOf(headers);
   const get = (data: any, column: string) => data[hm.get(column.toLowerCase()) ?? column];
   const parsed = rows.map((r) => ({ rownum: r.rownum, data: JSON.parse(r.data) }));
@@ -1153,6 +1157,9 @@ function matchScan(rows: RowRec[], headers: string[], exitNo: string, containers
   let target: ScanMatch["target"] = null;
   const byExit = wantedExit ? parsed.find((r) => exitKey(get(r.data, "Exit No")) === wantedExit) : undefined;
   if (byExit) target = { ...byExit, how: "exit" };
+  const wantedEst = estKey(est);
+  const byEst = !target && wantedEst ? parsed.find((r) => estKey(get(r.data, "EST NUMBER")) === wantedEst) : undefined;
+  if (byEst) target = { ...byEst, how: "est" };
 
   const near = (data: any) => {
     // Rows added by a BL sync have no Date; their sailing date stands in.
@@ -1242,7 +1249,7 @@ async function scanDocument(request: Request, env: Env, user: User) {
 
   const { headers } = await loadHeaders(env);
   const fields = payload.register || {};
-  const { target, linked } = matchScan(await loadRows(env), headers, cleanText(fields["Exit No"]?.value), fields["Container No"]?.value, fields["Date"]?.value);
+  const { target, linked } = matchScan(await loadRows(env), headers, cleanText(fields["Exit No"]?.value), fields["Container No"]?.value, fields["Date"]?.value, fields["EST NUMBER"]?.value);
   const documentId = await recordDocument(env, user, payload, cleanText(fields["Exit No"]?.value));
   return { filename: payload.filename, pages: payload.pages, text: payload.text, tables: payload.tables, fields, existing: target, linked, documentId, isDeclaration: payload.isDeclaration !== false };
 }
@@ -1252,7 +1259,7 @@ async function scanDocument(request: Request, env: Env, user: User) {
 async function matchManual(env: Env, body: any) {
   const exitNo = typeof body?.exitNo === "string" ? body.exitNo.trim().slice(0, 80) : "";
   const { headers } = await loadHeaders(env);
-  const { target, linked } = matchScan(await loadRows(env), headers, exitNo, body?.containers, body?.date);
+  const { target, linked } = matchScan(await loadRows(env), headers, exitNo, body?.containers, body?.date, body?.est);
   return { existing: target, linked };
 }
 
@@ -1270,7 +1277,7 @@ async function saveScan(env: Env, user: User, body: any) {
   const hm = headerMapOf(headers);
   const blHeader = hm.get("bl number");
   const named = (column: string) => hm.get(column.toLowerCase()) ?? column;
-  const { target: existing, linked } = matchScan(await loadRows(env), headers, exitNo, body?.containers, body?.date);
+  const { target: existing, linked } = matchScan(await loadRows(env), headers, exitNo, body?.containers, body?.date, body?.est);
 
   // The review screen showed which row this goes to; if the register has moved on, ask again.
   const expected = Number.isInteger(body?.expectRow) ? body.expectRow : null;
@@ -1287,14 +1294,17 @@ async function saveScan(env: Env, user: User, body: any) {
   if (existing) {
     rownum = existing.rownum;
     const before = { ...existing.data };
-    if (existing.how === "container") existing.data[named("Exit No")] = exitNo;
+    if (existing.how !== "exit") existing.data[named("Exit No")] = exitNo;
     for (const [column, value] of Object.entries(updates)) existing.data[named(column)] = value;
+    checkOrderChange(user, hm, before, existing.data, await isOrderRow(env, rownum));
     stmts.push(saveRowStmt(env, rownum, existing.data, blHeader));
     stmts.push(auditStmt(env, user, "row.update", rownum, `Updated row ${rownum} ${origin}${source}`, diffFields(before, existing.data)));
   } else {
     rownum = await nextRownum(env);
     const data: Record<string, any> = { [named("Exit No")]: exitNo };
     for (const [column, value] of Object.entries(updates)) data[named(column)] = value;
+    checkOrderChange(user, hm, {}, data, false);
+    if ("EST NUMBER" in updates) rejectTakenEst(await loadRows(env), hm, updates["EST NUMBER"]);
     stmts.push(
       env.DB.prepare("INSERT INTO rows(rownum, bl_key, data) VALUES (?, ?, ?)").bind(rownum, blHeader ? blKeyOf(data[blHeader]) : "", JSON.stringify(data)),
       auditStmt(env, user, "row.create", rownum, `Added row ${rownum} ${origin}${source}`, diffFields({}, data))
@@ -1388,6 +1398,7 @@ async function createEntry(env: Env, user: User, body: any) {
 
   const data: Record<string, any> = {};
   for (const [column, value] of Object.entries(filled)) data[hm.get(column.toLowerCase()) ?? column] = value;
+  checkOrderChange(user, hm, {}, data, false);
   const rownum = await nextRownum(env);
   await env.DB.batch([
     env.DB.prepare("INSERT INTO rows(rownum, bl_key, data) VALUES (?, ?, ?)").bind(rownum, blHeader ? blKeyOf(data[blHeader]) : "", JSON.stringify(data)),
@@ -1450,6 +1461,8 @@ async function updateEntry(env: Env, user: User, body: any) {
     if (value === null) delete data[header(column)];
     else data[header(column)] = value;
   }
+  checkOrderChange(user, hm, before, data, await isOrderRow(env, rownum));
+  if ("EST NUMBER" in values) rejectTakenEst(rows, hm, values["EST NUMBER"], rownum);
   const changes = diffFields(before, data);
   if (!Object.keys(changes).length) return { success: true, row: rownum, fieldsUpdated: [] };
   await env.DB.batch([
@@ -1476,6 +1489,209 @@ function rowLabel(data: any): string {
   const bl = useful(find("bl number"));
   const consignee = useful(find("consignee name"));
   return [exit && `Exit ${exit}`, bl && `BL ${bl}`, consignee].filter(Boolean).join(" · ") || "no reference";
+}
+
+/* ------------------------------------------------------------------ */
+/* Orders: from the EST number to the PL number, one team at a time     */
+/* ------------------------------------------------------------------ */
+
+// The teams a person can belong to (several are allowed). An admin may do every team's steps.
+const TEAMS = [
+  { id: "sales", label: "Sales", does: "Raises the EST number" },
+  { id: "accounts", label: "Accounts", does: "Enters the invoice number" },
+  { id: "purchase", label: "Purchase", does: "Enters the PM ordered, expected and received dates" },
+  { id: "production", label: "Production", does: "Enters the expected and actual production dates" },
+  { id: "dispatch", label: "Dispatch", does: "Enters the PL number" },
+];
+const TEAM_IDS = TEAMS.map((t) => t.id);
+const teamLabel = (id: string) => TEAMS.find((t) => t.id === id)?.label ?? id;
+const parseTeams = (text: any) => String(text || "").split(",").filter((t) => TEAM_IDS.includes(t));
+
+// An order's steps, strictly in this order: a step can be entered only once every step before
+// it is complete (all its columns filled), and cleared only while no later step has anything.
+// The values are columns of the order's register row, so the declaration, containers and cheque
+// scanned later go on the same row.
+const ORDER_STEPS = [
+  { id: "est", team: "sales", label: "EST number", columns: ["EST NUMBER"] },
+  { id: "invoice", team: "accounts", label: "Invoice number", columns: ["INVOICE NUMBER"] },
+  { id: "pm-ordered", team: "purchase", label: "PM ordered", columns: ["PM ORDERED DATE", "PM EXPECTED DATE"] },
+  { id: "pm-received", team: "purchase", label: "PM received", columns: ["PM RECEIVED DATE"] },
+  { id: "production-planned", team: "production", label: "Production planned", columns: ["PRODUCTION EXPECTED DATE"] },
+  { id: "production-done", team: "production", label: "Production done", columns: ["PRODUCTION ACTUAL DATE"] },
+  { id: "pl", team: "dispatch", label: "PL number", columns: ["PL NUMBER"] },
+];
+const ORDER_COLUMNS = ORDER_STEPS.flatMap((s) => s.columns);
+const ORDER_DATE_COLUMNS = ["PM ORDERED DATE", "PM EXPECTED DATE", "PM RECEIVED DATE", "PRODUCTION EXPECTED DATE", "PRODUCTION ACTUAL DATE"];
+
+const teamsOf = (user: User) => (user.role === "admin" ? TEAM_IDS : user.teams);
+const inTeam = (user: User, team: string) => teamsOf(user).includes(team);
+
+const cellOf = (data: any, hm: Map<string, string>, column: string) => data[hm.get(column.toLowerCase()) ?? column];
+const estKey = (value: any) => (isBlankCell(value) ? "" : cleanText(value).toUpperCase().replace(/\s+/g, ""));
+
+// Each step's state on a row: done when all its columns are filled.
+const stepsDone = (data: any, hm: Map<string, string>) => ORDER_STEPS.map((step) => step.columns.every((c) => !isBlankCell(cellOf(data, hm, c))));
+
+const isOrderRow = async (env: Env, rownum: number) => Boolean(await env.DB.prepare("SELECT 1 FROM orders WHERE rownum = ?").bind(rownum).first());
+
+// Checks a change to a register row against the order rules, wherever it comes from (the Orders
+// page, the entry form or a scan): only a step's team may change its columns, on any row; on an
+// order the steps must also go in order.
+function checkOrderChange(user: User, hm: Map<string, string>, before: any, after: any, isOrder: boolean) {
+  const done = stepsDone(after, hm);
+  ORDER_STEPS.forEach((step, i) => {
+    const changed = step.columns.filter((c) => cleanText(cellOf(before, hm, c)) !== cleanText(cellOf(after, hm, c)));
+    if (!changed.length) return;
+    if (!inTeam(user, step.team)) throw new HttpError(403, `Only ${teamLabel(step.team)} can enter the ${step.label}.`);
+    if (!isOrder) return;
+    const entered = changed.some((c) => !isBlankCell(cellOf(after, hm, c)));
+    const waiting = ORDER_STEPS.slice(0, i).find((_, j) => !done[j]);
+    if (entered && waiting) throw new HttpError(409, `The ${step.label} step can be entered once the ${waiting.label} step is done.`);
+    const cleared = changed.some((c) => isBlankCell(cellOf(after, hm, c)));
+    const later = ORDER_STEPS.slice(i + 1).find((next) => next.columns.some((c) => !isBlankCell(cellOf(after, hm, c))));
+    if (cleared && later) throw new HttpError(409, `The ${step.label} step cannot be cleared while the ${later.label} step is filled in.`);
+  });
+}
+
+// Statements that add columns to the register's header list the first time they are written.
+function newHeaderStmts(env: Env, headers: string[], columns: string[]) {
+  const hm = headerMapOf(headers);
+  const added = columns.filter((c) => !hm.has(c.toLowerCase()));
+  return added.length ? [metaSet(env, "headers", JSON.stringify([...headers, ...added]))] : [];
+}
+
+function orderValue(column: string, raw: any): any {
+  const value = String(raw ?? "").trim();
+  if (!value) return null;
+  if (value.length > 80) throw new HttpError(422, `'${column}' is too long.`);
+  if (ORDER_DATE_COLUMNS.includes(column)) {
+    const iso = toIsoDate(value);
+    if (!iso) throw new HttpError(422, `'${column}' must be a valid date.`);
+    return iso;
+  }
+  // As the entry form stores it: a plain number as a number (004598 -> 4598), anything else as text.
+  if (column === "EST NUMBER") return /^\d{1,15}$/.test(value) ? Number(value) : value;
+  return value;
+}
+
+function rejectTakenEst(rows: RowRec[], hm: Map<string, string>, est: any, ignoreRow?: number) {
+  const key = estKey(est);
+  if (!key) return;
+  const other = rows.find((r) => r.rownum !== ignoreRow && estKey(cellOf(JSON.parse(r.data), hm, "EST NUMBER")) === key);
+  if (other) throw new HttpError(409, `EST ${cleanText(est)} is already in the register, on row ${other.rownum}.`);
+}
+
+async function listOrders(env: Env, user: User) {
+  const { headers } = await loadHeaders(env);
+  const hm = headerMapOf(headers);
+  const { results } = await env.DB.prepare(
+    "SELECT o.rownum, o.raised_at, o.raised_by, r.data FROM orders o JOIN rows r ON r.rownum = o.rownum ORDER BY o.raised_at DESC"
+  ).all();
+  const orders = (results || []).map((r: any) => {
+    const data = JSON.parse(r.data);
+    const done = stepsDone(data, hm);
+    const next = ORDER_STEPS.find((_, i) => !done[i]) ?? null;
+    const text = (column: string) => (isBlankCell(cellOf(data, hm, column)) ? "" : cleanText(cellOf(data, hm, column)));
+    return {
+      row: r.rownum,
+      raisedAt: r.raised_at,
+      raisedBy: r.raised_by,
+      consignee: text("CONSIGNEE NAME"),
+      agent: text("Agent Name"),
+      exitNo: text("Exit No"),
+      values: Object.fromEntries(ORDER_COLUMNS.map((c) => [c, isBlankCell(cellOf(data, hm, c)) ? null : cellOf(data, hm, c)])),
+      done,
+      nextStep: next?.id ?? null,
+      waitingFor: next?.team ?? null,
+    };
+  });
+  // myTeams are the person's own teams (what "waiting for me" counts); an admin may still do every step.
+  return { teams: TEAMS, steps: ORDER_STEPS, myTeams: user.teams, orders };
+}
+
+// Sales raises an order: a new register row with the EST number (and the consignee and agent if known).
+async function createOrder(env: Env, user: User, body: any) {
+  if (!inTeam(user, "sales")) throw new HttpError(403, "Only Sales can raise an EST number.");
+  const est = orderValue("EST NUMBER", body?.est);
+  if (est === null) throw new HttpError(422, "Enter the EST number.");
+  const consignee = typeof body?.consignee === "string" ? body.consignee.trim().replace(/\s+/g, " ").slice(0, 200) : "";
+  const agent = typeof body?.agent === "string" && body.agent.trim() ? await masterAgentName(env, body.agent) : "";
+
+  const { headers } = await loadHeaders(env);
+  const hm = headerMapOf(headers);
+  rejectTakenEst(await loadRows(env), hm, est);
+
+  const named = (column: string) => hm.get(column.toLowerCase()) ?? column;
+  const data: Record<string, any> = { [named("EST NUMBER")]: est };
+  if (consignee) data[named("CONSIGNEE NAME")] = consignee;
+  if (agent) data[named("Agent Name")] = agent;
+  const rownum = await nextRownum(env);
+  const now = new Date().toISOString();
+  await env.DB.batch([
+    ...newHeaderStmts(env, headers, Object.keys(data)),
+    env.DB.prepare("INSERT INTO rows(rownum, bl_key, data) VALUES (?, '', ?)").bind(rownum, JSON.stringify(data)),
+    env.DB.prepare("INSERT INTO orders(rownum, raised_at, raised_by) VALUES (?, ?, ?)").bind(rownum, now, user.username),
+    auditStmt(env, user, "order.create", rownum, `Raised EST ${cleanText(est)} as row ${rownum}`, diffFields({}, data)),
+    metaSet(env, "modified_at", now),
+  ]);
+  return { success: true, row: rownum };
+}
+
+// A team enters its step on an order. `original` is what the person's form started from, so a
+// value someone else changed meanwhile is reported rather than overwritten.
+async function updateOrder(env: Env, user: User, body: any) {
+  const rownum = body?.row;
+  if (!Number.isInteger(rownum) || !isObj(body?.values) || !Object.keys(body.values).length) {
+    throw new HttpError(422, "Send a 'row' number and the 'values' to change.");
+  }
+  const values: Record<string, any> = {};
+  for (const [column, raw] of Object.entries(body.values)) {
+    if (!ORDER_COLUMNS.includes(column)) throw new HttpError(422, `'${column}' is not an order step.`);
+    values[column] = orderValue(column, raw);
+  }
+  if (!(await isOrderRow(env, rownum))) throw new HttpError(404, `Row ${rownum} is not an order.`);
+
+  const { headers } = await loadHeaders(env);
+  const hm = headerMapOf(headers);
+  const rows = await loadRows(env);
+  const target = rows.find((r) => r.rownum === rownum);
+  if (!target) throw new HttpError(404, `Row ${rownum} is no longer in the register.`);
+  const before = JSON.parse(target.data);
+  const header = (column: string) => hm.get(column.toLowerCase()) ?? column;
+  const comparableOrder = (column: string, value: any) => {
+    const text = cleanText(value);
+    return ORDER_DATE_COLUMNS.includes(column) ? toIsoDate(text) ?? text : text;
+  };
+
+  if (isObj(body.original)) {
+    const conflicts = Object.keys(values).filter(
+      (column) => column in body.original && comparableOrder(column, body.original[column]) !== comparableOrder(column, before[header(column)])
+    );
+    if (conflicts.length) {
+      throw new HttpError(409, `Someone else changed ${conflicts.join(", ")} meanwhile. Reopen the order to see the latest values.`, { conflicts });
+    }
+  }
+  if ("EST NUMBER" in values) {
+    if (values["EST NUMBER"] === null) throw new HttpError(422, "An order needs its EST number.");
+    rejectTakenEst(rows, hm, values["EST NUMBER"], rownum);
+  }
+
+  const after = { ...before };
+  for (const [column, value] of Object.entries(values)) {
+    if (value === null) delete after[header(column)];
+    else after[header(column)] = value;
+  }
+  checkOrderChange(user, hm, before, after, true);
+  const changes = diffFields(before, after);
+  if (!Object.keys(changes).length) return { success: true, row: rownum, fieldsUpdated: [] };
+  const est = cleanText(cellOf(after, hm, "EST NUMBER"));
+  await env.DB.batch([
+    ...newHeaderStmts(env, headers, Object.keys(values).map(header)),
+    saveRowStmt(env, rownum, after, hm.get("bl number")),
+    auditStmt(env, user, "order.update", rownum, `Entered ${Object.keys(changes).join(", ")} on EST ${est} (row ${rownum})`, changes),
+    metaSet(env, "modified_at", new Date().toISOString()),
+  ]);
+  return { success: true, row: rownum, fieldsUpdated: Object.keys(changes) };
 }
 
 /* ------------------------------------------------------------------ */
@@ -1533,7 +1749,8 @@ async function listAudit(env: Env, url: URL) {
 /* Sign-in, sessions and roles                                         */
 /* ------------------------------------------------------------------ */
 
-type User = { id: number; username: string; displayName: string; role: "admin" | "user"; mustChange: boolean };
+// role "user" is a team member: what they may enter is set by `teams` (see TEAMS). An admin may do everything.
+type User = { id: number; username: string; displayName: string; role: "admin" | "user"; teams: string[]; mustChange: boolean };
 
 const SESSION_COOKIE = "kenzol_session";
 const SESSION_DAYS = 7;
@@ -1598,13 +1815,14 @@ async function currentUser(env: Env, request: Request): Promise<User | null> {
   const token = sessionToken(request);
   if (!token) return null;
   const row: any = await env.DB.prepare(
-    `SELECT u.id, u.username, u.display_name, u.role, u.must_change FROM sessions s JOIN users u ON u.id = s.user_id
+    `SELECT u.id, u.username, u.display_name, u.role, u.teams, u.must_change FROM sessions s JOIN users u ON u.id = s.user_id
      WHERE s.token_hash = ? AND s.expires_at > ? AND u.active = 1`
   ).bind(await sha256(token), new Date().toISOString()).first();
-  return row ? { id: row.id, username: row.username, displayName: row.display_name, role: row.role, mustChange: Boolean(row.must_change) } : null;
+  return row ? userFromRow(row) : null;
 }
 
-const publicUser = (user: User) => ({ id: user.id, username: user.username, displayName: user.displayName, role: user.role, mustChange: user.mustChange });
+const userFromRow = (row: any): User => ({ id: row.id, username: row.username, displayName: row.display_name, role: row.role, teams: parseTeams(row.teams), mustChange: Boolean(row.must_change) });
+const publicUser = (user: User) => ({ id: user.id, username: user.username, displayName: user.displayName, role: user.role, teams: user.teams, mustChange: user.mustChange });
 
 // The first admin comes from a secret, so nobody can claim the account by reaching the site first.
 async function bootstrapAdmin(env: Env, username: string, password: string): Promise<any> {
@@ -1647,7 +1865,7 @@ async function login(env: Env, request: Request, url: URL) {
   }
 
   const token = toHex(crypto.getRandomValues(new Uint8Array(32)));
-  const user: User = { id: row.id, username: row.username, displayName: row.display_name, role: row.role, mustChange: Boolean(row.must_change) };
+  const user = userFromRow(row);
   // A password stored at a lower cost than the current setting is re-hashed now that we have it.
   const storedCost = Number(String(row.password_hash).split("$")[1]);
   const rehash = storedCost < PBKDF2_ITERATIONS ? [env.DB.prepare("UPDATE users SET password_hash = ? WHERE id = ?").bind(await hashPassword(password), row.id)] : [];
@@ -1686,9 +1904,10 @@ async function changePassword(env: Env, request: Request, user: User, body: any)
 /* ---------- Users (admin) ---------- */
 
 async function listUsers(env: Env) {
-  const { results } = await env.DB.prepare("SELECT id, username, display_name, role, active, must_change, created_at FROM users ORDER BY username").all();
+  const { results } = await env.DB.prepare("SELECT id, username, display_name, role, teams, active, must_change, created_at FROM users ORDER BY username").all();
   return {
-    users: (results || []).map((u: any) => ({ id: u.id, username: u.username, displayName: u.display_name, role: u.role, active: Boolean(u.active), mustChange: Boolean(u.must_change), createdAt: u.created_at })),
+    teams: TEAMS,
+    users: (results || []).map((u: any) => ({ id: u.id, username: u.username, displayName: u.display_name, role: u.role, teams: parseTeams(u.teams), active: Boolean(u.active), mustChange: Boolean(u.must_change), createdAt: u.created_at })),
   };
 }
 
@@ -1696,17 +1915,29 @@ const checkRole = (role: any) => {
   if (role !== "admin" && role !== "user") throw new HttpError(422, "Role must be admin or user.");
 };
 
+// A list of team ids, checked and in TEAMS order.
+function checkTeams(teams: any): string[] {
+  if (!Array.isArray(teams) || !teams.every((t) => TEAM_IDS.includes(t))) {
+    throw new HttpError(422, `Teams must be some of: ${TEAM_IDS.join(", ")}.`);
+  }
+  return TEAM_IDS.filter((t) => teams.includes(t));
+}
+
+const accessText = (role: string, teams: string[]) => (role === "admin" ? "admin" : teams.map(teamLabel).join(", ") || "no team");
+
 async function createUser(env: Env, admin: User, body: any) {
   const username = typeof body?.username === "string" ? body.username.trim() : "";
   if (!/^[A-Za-z0-9._-]{3,40}$/.test(username)) throw new HttpError(422, "Usernames are 3 to 40 letters, numbers, dots, dashes or underscores.");
   const displayName = typeof body?.displayName === "string" && body.displayName.trim() ? body.displayName.trim().slice(0, 80) : username;
   checkRole(body?.role);
+  const teams = checkTeams(body?.teams ?? []);
+  if (body.role !== "admin" && !teams.length) throw new HttpError(422, "Choose at least one team, or make this person an admin.");
   checkNewPassword(body?.password);
   const taken = await env.DB.prepare("SELECT id FROM users WHERE username = ?").bind(username).first();
   if (taken) throw new HttpError(409, `The username '${username}' is already taken.`);
   await env.DB.batch([
-    env.DB.prepare("INSERT INTO users(username, display_name, password_hash, role, active, must_change, created_at) VALUES (?, ?, ?, ?, 1, 1, ?)").bind(username, displayName, await hashPassword(body.password), body.role, new Date().toISOString()),
-    auditStmt(env, admin, "user.create", username, `Created ${body.role === "admin" ? "admin" : "standard"} user ${username}`),
+    env.DB.prepare("INSERT INTO users(username, display_name, password_hash, role, teams, active, must_change, created_at) VALUES (?, ?, ?, ?, ?, 1, 1, ?)").bind(username, displayName, await hashPassword(body.password), body.role, teams.join(","), new Date().toISOString()),
+    auditStmt(env, admin, "user.create", username, `Created user ${username} (${accessText(body.role, teams)})`),
   ]);
   return { success: true };
 }
@@ -1725,7 +1956,21 @@ async function updateUser(env: Env, admin: User, body: any) {
     checkRole(body.role);
     sets.push("role = ?");
     binds.push(body.role);
-    said.push(`role to ${body.role}`);
+    said.push(body.role === "admin" ? "made admin" : "no longer admin");
+  }
+  const role = body.role ?? target.role;
+  if (body.teams !== undefined) {
+    const teams = checkTeams(body.teams);
+    if (teams.join(",") !== String(target.teams || "")) {
+      sets.push("teams = ?");
+      binds.push(teams.join(","));
+      said.push(`teams to ${teams.map(teamLabel).join(", ") || "none"}`);
+    }
+  }
+  // A team member needs a team: without one they could not enter anything on an order.
+  if ((body.role !== undefined || body.teams !== undefined) && role !== "admin") {
+    const teams = body.teams !== undefined ? checkTeams(body.teams) : parseTeams(target.teams);
+    if (!teams.length) throw new HttpError(422, `Give ${target.username} at least one team, or keep them an admin.`);
   }
   if (typeof body.active === "boolean" && body.active !== Boolean(target.active)) {
     sets.push("active = ?");
@@ -2157,6 +2402,8 @@ async function route(request: Request, env: Env, url: URL): Promise<Response> {
         return json(await getEntry(env, Number(queryParam(url, "row", 1, 12))));
       case "/api/agents":
         return json(await listAgents(env));
+      case "/api/orders":
+        return json(await listOrders(env, user));
       case "/api/documents":
         return json(await listDocuments(env));
       case "/api/documents/file":
@@ -2191,6 +2438,10 @@ async function route(request: Request, env: Env, url: URL): Promise<Response> {
         return json(await matchManual(env, await readJson(request)));
       case "/api/scan/save":
         return json(await saveScan(env, user, await readJson(request)));
+      case "/api/orders/create":
+        return json(await createOrder(env, user, await readJson(request)));
+      case "/api/orders/update":
+        return json(await updateOrder(env, user, await readJson(request)));
       case "/api/register/delete":
         requireAdmin(user);
         return json(await deleteRegisterRows(env, user, await readJson(request)));
