@@ -67,6 +67,23 @@ export function TelexBadge({ shipment }) {
   return <span className={`badge ${released ? "badge-ok" : "badge-wait"}`}>{released ? "Released" : "Pending"}</span>;
 }
 
+// Payment from the consignee is kept per BL, like telex; rows without a BL show it only once received.
+export function PaymentBadge({ shipment }) {
+  const received = shipment.paymentStatus === "Received";
+  if (!shipment.bl && !received) return <Nil />;
+  return <span className={`badge ${received ? "badge-ok" : "badge-wait"}`}>{received ? "Received" : "Pending"}</span>;
+}
+
+// Cheque refund, per row: Due once the reminder date has passed, Pending before that.
+export function RefundBadge({ shipment }) {
+  if (shipment.refundStatus === "Received") return <span className="badge badge-ok">Received</span>;
+  if (!hasCheque(shipment)) return <Nil />;
+  const due = shipment.refundDays !== null && shipment.refundDays <= 0;
+  return <span className={`badge ${due ? "badge-danger" : "badge-wait"}`} title={shipment.refundRemindOn ? `Refund reminder from ${formatDate(shipment.refundRemindOn)}` : undefined}>{due ? "Due" : "Pending"}</span>;
+}
+
+export const hasCheque = (s) => Boolean(s.chequeNumber) || s.chequeAmount !== null;
+
 const COLUMNS = {
   est: { label: "EST no.", cell: (s) => s.est || <Nil /> },
   date: { label: "Date", cell: (s) => (s.date ? formatDate(s.date) : <Nil />), nowrap: true },
@@ -86,7 +103,9 @@ const COLUMNS = {
   type: { label: "Type", cell: (s) => (s.type ? s.type : <span className="muted" title="Type not recorded; category worked out from the destination">Not recorded</span>) },
   eta: { label: "Vessel ETA", cell: (s) => <EtaText eta={s.eta} days={s.etaDays} />, nowrap: true },
   bl: { label: "BL number", cell: (s) => s.bl || <Nil />, mono: true },
-  telex: { label: "Telex", cell: (s) => <TelexBadge shipment={s} /> }
+  telex: { label: "Telex", cell: (s) => <TelexBadge shipment={s} /> },
+  payment: { label: "Payment", cell: (s) => <PaymentBadge shipment={s} /> },
+  refund: { label: "Refund", cell: (s) => <RefundBadge shipment={s} /> }
 };
 
 const PAGE = 50;

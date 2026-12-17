@@ -1,35 +1,64 @@
 import { useDeferredValue, useMemo, useState } from "react";
-import { DownloadSimple } from "@phosphor-icons/react";
-import { SearchField, ShipmentTable } from "../components.jsx";
+import { CaretDown, DownloadSimple } from "@phosphor-icons/react";
+import { SearchField, ShipmentTable, hasCheque } from "../components.jsx";
 import { ALERT_DAYS, matchesQuery, timeAgo } from "../lib.js";
 
-const COLUMNS = ["est", "date", "exitNo", "cheque", "agent", "eta", "bl", "telex"];
+const COLUMNS = ["est", "date", "exitNo", "cheque", "agent", "eta", "bl", "telex", "payment", "refund"];
 
 const FILTERS = [
   { id: "all", label: "All", test: () => true },
   { id: "arriving", label: `Arriving in ${ALERT_DAYS} days`, test: (s) => s.etaDays !== null && s.etaDays >= 0 && s.etaDays <= ALERT_DAYS },
-  { id: "refunds", label: "Refunds due", test: (s) => s.refundDays !== null && s.refundDays <= 0 && s.refundStatus !== "Received" },
-  { id: "telex", label: "Telex pending", test: (s) => Boolean(s.bl) && s.telexStatus !== "Released" }
+  { id: "telex", label: "Telex pending", test: (s) => Boolean(s.bl) && s.telexStatus !== "Released" },
+  // Marking payment or a refund received takes the row off these tabs, as releasing telex does.
+  { id: "payment", label: "Payment pending", test: (s) => Boolean(s.bl) && s.paymentStatus !== "Received" },
+  { id: "refund", label: "Refund pending", test: (s) => hasCheque(s) && s.refundStatus !== "Received" },
+  { id: "refunds", label: "Refunds due", test: (s) => s.refundDays !== null && s.refundDays <= 0 && s.refundStatus !== "Received" }
 ];
+
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+
+// A row's date: its register Date, or for rows from a BL sync (no Date yet) their ETD.
+const when = (s) => String(s.date || s.etd || "").slice(0, 10);
+const ISO = /^(\d{4})-(\d{2})-\d{2}$/;
 
 export function Dashboard({ data, onOpen }) {
   const [filter, setFilter] = useState("all");
+  const [year, setYear] = useState("");
+  const [month, setMonth] = useState(""); // "01".."12"
   const [query, setQuery] = useState("");
   const needle = useDeferredValue(query.trim().toLowerCase());
   const shipments = data?.shipments;
 
+  // Years that have rows, newest first.
+  const years = useMemo(() => {
+    const found = new Set();
+    for (const s of shipments || []) {
+      const m = ISO.exec(when(s));
+      if (m) found.add(m[1]);
+    }
+    return [...found].sort().reverse();
+  }, [shipments]);
+
+  // Rows in the chosen year and month. Rows without a date only show when neither is chosen.
+  const inPeriod = useMemo(() => {
+    if (!year && !month) return shipments || [];
+    return (shipments || []).filter((s) => {
+      const m = ISO.exec(when(s));
+      return m && (!year || m[1] === year) && (!month || m[2] === month);
+    });
+  }, [shipments, year, month]);
+
   const counts = useMemo(
-    () => Object.fromEntries(FILTERS.map((f) => [f.id, (shipments || []).filter(f.test).length])),
-    [shipments]
+    () => Object.fromEntries(FILTERS.map((f) => [f.id, inPeriod.filter(f.test).length])),
+    [inPeriod]
   );
 
-  // Date-wise, newest first (rows from a BL sync have no Date yet, so their ETD places them).
+  // Date-wise, newest first.
   const rows = useMemo(() => {
     const test = FILTERS.find((f) => f.id === filter).test;
-    const when = (s) => String(s.date || s.etd || "").slice(0, 10);
-    return (shipments || []).filter((s) => test(s) && matchesQuery(s, needle))
+    return inPeriod.filter((s) => test(s) && matchesQuery(s, needle))
       .sort((a, b) => when(b).localeCompare(when(a)) || b.row - a.row);
-  }, [shipments, filter, needle]);
+  }, [inPeriod, filter, needle]);
 
   return (
     <section className="view">
@@ -40,6 +69,29 @@ export function Dashboard({ data, onOpen }) {
         </div>
         <a className="btn" href="/api/excel/download" download><DownloadSimple size={15} /> Download .xlsx</a>
       </header>
+
+      <div className="period-filter" role="group" aria-label="Filter by date">
+        <div className="select">
+          <select value={year} onChange={(event) => setYear(event.target.value)} aria-label="Year">
+            <option value="">All years</option>
+            {years.map((y) => <option key={y} value={y}>{y}</option>)}
+          </select>
+          <CaretDown size={13} />
+        </div>
+        <div className="select">
+          <select value={month} onChange={(event) => setMonth(event.target.value)} aria-label="Month">
+            <option value="">All months</option>
+            {MONTHS.map((name, i) => <option key={name} value={String(i + 1).padStart(2, "0")}>{name}</option>)}
+          </select>
+          <CaretDown size={13} />
+        </div>
+        {(year || month) && (
+          <>
+            <span className="muted">{inPeriod.length} of {shipments?.length || 0} rows</span>
+            <button className="btn btn-sm" onClick={() => { setYear(""); setMonth(""); }}>Clear</button>
+          </>
+        )}
+      </div>
 
       <div className="toolbar">
         <div className="tabs" role="tablist" aria-label="Filter shipments">
@@ -53,7 +105,7 @@ export function Dashboard({ data, onOpen }) {
       </div>
 
       <ShipmentTable rows={rows} columns={COLUMNS} onOpen={onOpen} empty={shipments ? "No shipments match." : "Loading…"} />
-      <p className="hint muted">Select a row to update the cheque amount, cheque issue date, telex or payment status.</p>
+      <p className="hint muted">Select a row to update the cheque amount, cheque issue date, telex, payment or refund status. Rows marked released or received leave the pending tabs.</p>
     </section>
   );
 }

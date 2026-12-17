@@ -7,9 +7,7 @@ import { ShipLoader } from "../Animations.jsx";
 // How each order column is labelled and entered.
 const FIELDS = {
   "EST NUMBER": { label: "EST no." },
-  "INVOICE NUMBER": { label: "Invoice no." },
-  "PM ORDERED DATE": { label: "PM ordered on", date: true },
-  "PM EXPECTED DATE": { label: "PM expected on", date: true },
+  "PM EXPECTED DATE": { label: "PM expected at the plant on", date: true },
   "PM RECEIVED DATE": { label: "PM received on", date: true },
   "PRODUCTION EXPECTED DATE": { label: "Production expected on", date: true },
   "PRODUCTION ACTUAL DATE": { label: "Production done on", date: true },
@@ -23,6 +21,9 @@ const TABS = [
   { id: "all", label: "All" }
 ];
 
+// Today on this computer, as YYYY-MM-DD: the day Purchase marks the PM received.
+const todayIso = () => new Date().toLocaleDateString("sv-SE");
+
 const post = (url, body) => apiRequest(url, { method: "POST", body: JSON.stringify(body) });
 const asInput = (column, value) => {
   if (value === null || value === undefined) return "";
@@ -34,11 +35,13 @@ const show = (column, value) => (value === null || value === undefined || value 
 // The orders waiting for this person: those whose next step belongs to one of their teams.
 export const waitingForMe = (data) => (data?.orders || []).filter((o) => o.waitingFor && data.myTeams.includes(o.waitingFor));
 
-export function OrdersView({ data, error, user, onReload, onOpenRow }) {
+// openOrderRow is the order open from the link (#orders/<row>); onOpenOrder(row | null) opens or closes one.
+export function OrdersView({ data, error, user, onReload, onOpenRow, openOrderRow, onOpenOrder }) {
   const mine = useMemo(() => waitingForMe(data), [data]);
   const [tab, setTab] = useState(() => (user.role === "admin" ? "open" : "mine"));
   const [query, setQuery] = useState("");
-  const [openRow, setOpenRow] = useState(null);
+  const openRow = openOrderRow;
+  const setOpenRow = onOpenOrder;
   const [raising, setRaising] = useState(false);
   const [notice, setNotice] = useState(null);
 
@@ -53,7 +56,7 @@ export function OrdersView({ data, error, user, onReload, onOpenRow }) {
 
   const needle = query.trim().toUpperCase();
   const shown = (tab === "mine" ? mine : (data?.orders || []).filter((o) => tab === "all" || (tab === "open" ? o.nextStep : !o.nextStep)))
-    .filter((o) => !needle || [o.values["EST NUMBER"], o.values["INVOICE NUMBER"], o.values["PL NUMBER"], o.consignee, o.agent, o.exitNo]
+    .filter((o) => !needle || [o.values["EST NUMBER"], o.values["PL NUMBER"], o.consignee, o.agent, o.exitNo]
       .some((v) => String(v ?? "").toUpperCase().includes(needle)));
   const order = openRow !== null ? data?.orders.find((o) => o.row === openRow) : null;
 
@@ -62,7 +65,7 @@ export function OrdersView({ data, error, user, onReload, onOpenRow }) {
       <header className="view-head">
         <div>
           <h1>Orders</h1>
-          <p className="muted">Each order goes from Sales to Accounts, Purchase, Production and Dispatch. When it reaches your team, open it and enter your part.</p>
+          <p className="muted">Each order goes from Sales to Purchase, Production and Dispatch. When it reaches your team you are notified: open it and enter your part.</p>
         </div>
         {inTeam(user, "sales") && (
           <button className="btn btn-primary" onClick={() => setRaising(true)}><Plus size={15} /> Raise EST number</button>
@@ -80,7 +83,7 @@ export function OrdersView({ data, error, user, onReload, onOpenRow }) {
             </button>
           ))}
         </div>
-        <SearchField value={query} onChange={setQuery} placeholder="EST, invoice, PL, consignee…" label="Search orders" />
+        <SearchField value={query} onChange={setQuery} placeholder="EST, PL, consignee…" label="Search orders" />
       </div>
 
       {!data && !error && <ShipLoader size="sm" label="Loading orders…" />}
@@ -141,7 +144,7 @@ export function OrdersView({ data, error, user, onReload, onOpenRow }) {
           onClose={() => setRaising(false)}
           onRaised={async (row, est) => {
             setRaising(false);
-            setNotice({ type: "success", title: `EST ${est} raised`, text: "It is now waiting for Accounts to enter the invoice number." });
+            setNotice({ type: "success", title: `EST ${est} raised`, text: "Purchase has been notified to raise the PO." });
             await onReload();
             setOpenRow(row);
           }}
@@ -222,6 +225,8 @@ function OrderStep({ step, order, done, unlocked, mayEdit, teamLabel, saving, di
   useEffect(() => setValues(initial), [initial]);
   const changed = step.columns.filter((c) => (values[c] ?? "").trim() !== initial[c]);
   const status = done ? "Done" : !unlocked ? "Not yet" : mayEdit ? "Waiting for you" : `Waiting for ${teamLabel(step.team)}`;
+  // The PM arrives: one click saves today as the received date. Once saved it can be corrected like any date.
+  const receiving = step.id === "pm-received" && !done && mayEdit;
 
   return (
     <li className={`order-step ${done ? "is-done" : ""} ${!unlocked ? "is-locked" : ""} ${unlocked && !done && mayEdit ? "is-mine" : ""}`}>
@@ -231,7 +236,18 @@ function OrderStep({ step, order, done, unlocked, mayEdit, teamLabel, saving, di
         <span className="muted">{teamLabel(step.team)}</span>
         <span className={`badge ${done ? "badge-ok" : unlocked && mayEdit ? "badge-accent" : "badge-wait"}`}>{status}</span>
       </div>
-      {mayEdit ? (
+      {receiving ? (
+        <div className="order-step-form order-step-receive">
+          <p className="muted">
+            {order.values["PM EXPECTED DATE"] ? `Expected on ${show("PM EXPECTED DATE", order.values["PM EXPECTED DATE"])}. ` : ""}
+            Click when the packaging material reaches the plant: today is saved as the date it arrived, and Production is notified.
+          </p>
+          <button type="button" className="btn btn-primary" disabled={disabled}
+            onClick={() => onSave({ "PM RECEIVED DATE": todayIso() }, { "PM RECEIVED DATE": order.values["PM RECEIVED DATE"] ?? null })}>
+            {saving ? <Spinner /> : <Check size={15} />} Product received
+          </button>
+        </div>
+      ) : mayEdit ? (
         <form
           className="order-step-form"
           onSubmit={(event) => {
@@ -296,7 +312,7 @@ function RaiseForm({ onClose, onRaised }) {
         <header className="modal-head">
           <div>
             <h2 id="raise-title">Raise EST number</h2>
-            <p className="muted">Starts a new order. Accounts is asked for the invoice number next.</p>
+            <p className="muted">Starts a new order. Purchase is notified to raise the PO next.</p>
           </div>
           <button className="icon-btn" onClick={onClose} aria-label="Close"><X size={16} /></button>
         </header>

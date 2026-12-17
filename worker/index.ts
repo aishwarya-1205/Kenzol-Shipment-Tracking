@@ -17,6 +17,8 @@ export interface Env {
   GCS_SIGNER_KEY?: string;
   BOOTSTRAP_ADMIN_PASSWORD?: string;
   PASSWORD_ITERATIONS?: string;
+  // Rows dated before this day (YYYY-MM-DD) stay in the database but are not shown on the website.
+  HIDE_BEFORE?: string;
 }
 
 const PROVIDER_URL = "https://api.sinay.ai/container-tracking/api/v2/shipment";
@@ -477,6 +479,24 @@ async function loadRows(env: Env): Promise<RowRec[]> {
   return results || [];
 }
 
+// The rows the website shows: those dated before HIDE_BEFORE are kept in the database (and in
+// backups, duplicate checks and BL syncs) but left out of every page and the download. A row's date
+// is its Date, or its vessel ETD until it has one; rows with neither are always shown.
+async function loadVisibleRows(env: Env): Promise<RowRec[]> {
+  const rows = await loadRows(env);
+  const cutoff = toIsoDate(cleanText(env.HIDE_BEFORE));
+  if (!cutoff) return rows;
+  const { headers } = await loadHeaders(env);
+  const hm = headerMapOf(headers);
+  const dateHeader = hm.get("date");
+  const etdHeader = hm.get("vessel etd");
+  return rows.filter((r) => {
+    const data = JSON.parse(r.data);
+    const when = (dateHeader && toIsoDate(cleanText(data[dateHeader]))) || (etdHeader && toIsoDate(cleanText(data[etdHeader])));
+    return !when || when >= cutoff;
+  });
+}
+
 function metaSet(env: Env, key: string, value: string) {
   return env.DB.prepare(
     "INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
@@ -662,7 +682,7 @@ async function excelSummary(env: Env, all = false) {
   const appColumns = Object.values(EDITABLE).map((spec) => spec.header).filter((h) => !hm.has(h.toLowerCase()));
   const columns = all ? [...headers, ...appColumns] : REGISTER_COLUMNS.filter((c) => hm.has(c.toLowerCase()));
   const rows: any[] = [];
-  for (const r of await loadRows(env)) {
+  for (const r of await loadVisibleRows(env)) {
     const data = JSON.parse(r.data);
     const values: Record<string, any> = {};
     for (const name of columns) {
@@ -709,7 +729,7 @@ async function loadShipments(env: Env): Promise<{ shipments: Shipment[]; meta: R
     return typeof v === "number" ? v : null;
   };
 
-  const shipments = (await loadRows(env)).map((r) => {
+  const shipments = (await loadVisibleRows(env)).map((r) => {
     const data = JSON.parse(r.data);
     const field = (name: string) => cleanText(data[EDITABLE[name].header]);
     const type = text(data, "TYPE");
@@ -890,9 +910,36 @@ async function openNotifications(env: Env) {
   // Arrivals soonest first; refunds by how soon the cheque expires.
   const shipping = [...arrivals.entries()].filter(([key]) => !paid.has(key)).map(([, a]) => a).sort((a, b) => a.days - b.days);
   refunds.sort((a, b) => a.expiryDays - b.expiryDays);
-  const items = [...shipping, ...refunds];
+  const items = [...shipping, ...refunds, ...orderNotifications(await loadOrders(env), today)];
   return { today, shipments, items };
 }
+
+// Order notifications go to one team each and clear once that team has done its part:
+//  - the team whose step is next is told the order is waiting for it (Purchase when Sales raises
+//    the EST, Production once the PM is received, Dispatch once production is done, and so on);
+//  - Production is also told the PM expected date as soon as Purchase raises the PO, so it can
+//    plan; a new expected date is a new notification.
+function orderNotifications(orders: any[], today: string) {
+  const items: any[] = [];
+  const dateOf = (value: any) => (value === null || value === undefined ? null : toIsoDate(cleanText(value)));
+  for (const o of orders) {
+    const base = { kind: "order", row: o.row, est: cleanText(o.values["EST NUMBER"]), consignee: o.consignee, agent: o.agent };
+    const expected = dateOf(o.values["PM EXPECTED DATE"]);
+    const received = dateOf(o.values["PM RECEIVED DATE"]);
+    if (expected && !received) {
+      items.push({ ...base, id: `order:${o.row}:pm-expected:${expected}`, team: "production", event: "pm-expected", date: expected, days: daysBetween(today, expected) });
+    }
+    const step = ORDER_STEPS.find((s) => s.id === o.nextStep);
+    if (!step || step.id === "est") continue;
+    // The date that matters to the team now: when the PM should arrive, or when it did.
+    const date = step.id === "pm-received" ? expected : step.id === "production-planned" ? received : null;
+    items.push({ ...base, id: `order:${o.row}:${step.id}`, team: step.team, event: "waiting", step: step.id, stepLabel: step.label, date, days: date ? daysBetween(today, date) : null });
+  }
+  return items;
+}
+
+// Order notifications are only for the members of their team.
+const forUser = (user: User) => (item: any) => item.kind !== "order" || user.teams.includes(item.team);
 
 // Rows are moved to deleted_rows rather than erased, so an admin can restore them.
 async function deleteRegisterRows(env: Env, user: User, body: any) {
@@ -1074,7 +1121,7 @@ function exportTable(headers: string[], records: RowRec[]): { columns: string[];
 
 async function downloadExcel(env: Env, format: string): Promise<Response> {
   const { headers: registerHeaders, meta } = await loadHeaders(env);
-  const { columns: headers, rows } = exportTable(registerHeaders, await loadRows(env));
+  const { columns: headers, rows } = exportTable(registerHeaders, await loadVisibleRows(env));
   const stamp = new Intl.DateTimeFormat("sv-SE", {
     timeZone: env.APP_TIMEZONE || "UTC",
     year: "numeric",
@@ -1498,8 +1545,8 @@ function rowLabel(data: any): string {
 // The teams a person can belong to (several are allowed). An admin may do every team's steps.
 const TEAMS = [
   { id: "sales", label: "Sales", does: "Raises the EST number" },
-  { id: "accounts", label: "Accounts", does: "Enters the invoice number" },
-  { id: "purchase", label: "Purchase", does: "Enters the PM ordered, expected and received dates" },
+  { id: "accounts", label: "Accounts", does: "Enters the invoice number in the register" },
+  { id: "purchase", label: "Purchase", does: "Raises the PO with the PM expected date, then marks the PM received" },
   { id: "production", label: "Production", does: "Enters the expected and actual production dates" },
   { id: "dispatch", label: "Dispatch", does: "Enters the PL number" },
 ];
@@ -1510,11 +1557,11 @@ const parseTeams = (text: any) => String(text || "").split(",").filter((t) => TE
 // An order's steps, strictly in this order: a step can be entered only once every step before
 // it is complete (all its columns filled), and cleared only while no later step has anything.
 // The values are columns of the order's register row, so the declaration, containers and cheque
-// scanned later go on the same row.
+// scanned later go on the same row. Purchase's PO gives the date the packaging material (PM) is
+// expected at the plant; "PM received" is stamped with the day Purchase marks it received.
 const ORDER_STEPS = [
   { id: "est", team: "sales", label: "EST number", columns: ["EST NUMBER"] },
-  { id: "invoice", team: "accounts", label: "Invoice number", columns: ["INVOICE NUMBER"] },
-  { id: "pm-ordered", team: "purchase", label: "PM ordered", columns: ["PM ORDERED DATE", "PM EXPECTED DATE"] },
+  { id: "pm-ordered", team: "purchase", label: "PO raised", columns: ["PM EXPECTED DATE"] },
   { id: "pm-received", team: "purchase", label: "PM received", columns: ["PM RECEIVED DATE"] },
   { id: "production-planned", team: "production", label: "Production planned", columns: ["PRODUCTION EXPECTED DATE"] },
   { id: "production-done", team: "production", label: "Production done", columns: ["PRODUCTION ACTUAL DATE"] },
@@ -1522,6 +1569,12 @@ const ORDER_STEPS = [
 ];
 const ORDER_COLUMNS = ORDER_STEPS.flatMap((s) => s.columns);
 const ORDER_DATE_COLUMNS = ["PM ORDERED DATE", "PM EXPECTED DATE", "PM RECEIVED DATE", "PRODUCTION EXPECTED DATE", "PRODUCTION ACTUAL DATE"];
+
+// Register columns a team owns that are not an order step: only that team may change them, on any row.
+const TEAM_COLUMNS = [
+  { team: "accounts", label: "invoice number", column: "INVOICE NUMBER" },
+  { team: "purchase", label: "PM ordered date", column: "PM ORDERED DATE" },
+];
 
 const teamsOf = (user: User) => (user.role === "admin" ? TEAM_IDS : user.teams);
 const inTeam = (user: User, team: string) => teamsOf(user).includes(team);
@@ -1538,6 +1591,11 @@ const isOrderRow = async (env: Env, rownum: number) => Boolean(await env.DB.prep
 // page, the entry form or a scan): only a step's team may change its columns, on any row; on an
 // order the steps must also go in order.
 function checkOrderChange(user: User, hm: Map<string, string>, before: any, after: any, isOrder: boolean) {
+  for (const owned of TEAM_COLUMNS) {
+    if (cleanText(cellOf(before, hm, owned.column)) !== cleanText(cellOf(after, hm, owned.column)) && !inTeam(user, owned.team)) {
+      throw new HttpError(403, `Only ${teamLabel(owned.team)} can enter the ${owned.label}.`);
+    }
+  }
   const done = stepsDone(after, hm);
   ORDER_STEPS.forEach((step, i) => {
     const changed = step.columns.filter((c) => cleanText(cellOf(before, hm, c)) !== cleanText(cellOf(after, hm, c)));
@@ -1581,13 +1639,14 @@ function rejectTakenEst(rows: RowRec[], hm: Map<string, string>, est: any, ignor
   if (other) throw new HttpError(409, `EST ${cleanText(est)} is already in the register, on row ${other.rownum}.`);
 }
 
-async function listOrders(env: Env, user: User) {
+// Every order with its step values and the step it is waiting for.
+async function loadOrders(env: Env) {
   const { headers } = await loadHeaders(env);
   const hm = headerMapOf(headers);
   const { results } = await env.DB.prepare(
     "SELECT o.rownum, o.raised_at, o.raised_by, r.data FROM orders o JOIN rows r ON r.rownum = o.rownum ORDER BY o.raised_at DESC"
   ).all();
-  const orders = (results || []).map((r: any) => {
+  return (results || []).map((r: any) => {
     const data = JSON.parse(r.data);
     const done = stepsDone(data, hm);
     const next = ORDER_STEPS.find((_, i) => !done[i]) ?? null;
@@ -1605,6 +1664,10 @@ async function listOrders(env: Env, user: User) {
       waitingFor: next?.team ?? null,
     };
   });
+}
+
+async function listOrders(env: Env, user: User) {
+  const orders = await loadOrders(env);
   // myTeams are the person's own teams (what "waiting for me" counts); an admin may still do every step.
   return { teams: TEAMS, steps: ORDER_STEPS, myTeams: user.teams, orders };
 }
@@ -2143,6 +2206,28 @@ async function mergeAgents(env: Env, user: User, body: any) {
   return { success: true, rows: rewrite.rows };
 }
 
+// Removes an agent nobody uses. One still on register rows must first be merged into another
+// (which moves the rows) or deactivated, so no row is left naming an agent that is not on the list.
+async function deleteAgent(env: Env, user: User, body: any) {
+  const agent: any = await env.DB.prepare("SELECT * FROM agents WHERE id = ?").bind(body?.id ?? null).first();
+  if (!agent) throw new HttpError(404, "That agent is no longer on the list.");
+  const { headers } = await loadHeaders(env);
+  const header = headerMapOf(headers).get("agent name");
+  let rows = 0;
+  if (header) {
+    for (const r of await loadRows(env)) if (agentKey(cleanText(JSON.parse(r.data)[header])) === agent.name_key) rows++;
+  }
+  if (rows) {
+    throw new HttpError(409, `${agent.name} is on ${rows} register row${rows === 1 ? "" : "s"}. Move them to another agent first, or deactivate it instead.`, { rows });
+  }
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM agents WHERE id = ?").bind(agent.id),
+    auditStmt(env, user, "agent.delete", agent.name, `Deleted agent ${agent.name}`),
+    metaSet(env, "modified_at", new Date().toISOString()),
+  ]);
+  return { success: true };
+}
+
 /* ------------------------------------------------------------------ */
 /* Notification log, read state and history                            */
 /* ------------------------------------------------------------------ */
@@ -2181,7 +2266,7 @@ async function notifications(env: Env, user: User) {
   const { today, items } = await openNotifications(env);
   await syncNotificationLog(env, items);
   const states = await notificationStates(env, user);
-  const withState = items.map((item) => {
+  const withState = items.filter(forUser(user)).map((item) => {
     const state = states.get(item.id);
     return { ...item, read: Boolean(state?.read_at), dismissed: Boolean(state?.dismissed_at) };
   });
@@ -2205,8 +2290,7 @@ async function notificationHistory(env: Env, user: User) {
   const byRow = new Map(shipments.map((s) => [s.row, s]));
   return {
     today,
-    items: (results || []).map((r: any) => {
-      const item = JSON.parse(r.data);
+    items: (results || []).map((r: any) => ({ r, item: JSON.parse(r.data) })).filter(({ item }) => forUser(user)(item)).map(({ r, item }) => {
       const state = states.get(r.id);
       const shipment = byRow.get(item.row);
       const received = item.kind === "refund" ? shipment?.refundStatus === RECEIVED : shipment?.paymentStatus === RECEIVED;
@@ -2463,6 +2547,9 @@ async function route(request: Request, env: Env, url: URL): Promise<Response> {
       case "/api/agents/merge":
         requireAdmin(user);
         return json(await mergeAgents(env, user, await readJson(request)));
+      case "/api/agents/delete":
+        requireAdmin(user);
+        return json(await deleteAgent(env, user, await readJson(request)));
     }
   }
   throw new HttpError(404, "Not found");

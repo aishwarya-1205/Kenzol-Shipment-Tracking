@@ -279,6 +279,7 @@ const body = [
   // 7
   h1("7. Shipping agents"),
   p("The **Shipping agents** page shows every shipment handled by one agent."),
+  p("Admins also see three buttons at the top of the page. **Add agent** puts a new agent on the list. **Edit agent** renames the selected agent (every register row that uses it changes too) or makes it inactive, so it can no longer be chosen on new entries. **Delete agent** removes it; if it is still on register rows, you first choose another agent to move those rows to."),
   ...picture("06-agents", "Shipping agents"),
   ...legend([
     [1, "Type part of an agent's name to find them."],

@@ -27,6 +27,9 @@
     "DOCUMENTS_BUCKET": "kenzol-documents-745294756799",
     // Password hashing cost. 10,000 fits the free Workers plan's 10 ms CPU limit; on the paid
     // plan remove this line (default 100,000) and passwords are strengthened at next sign-in.
-    "PASSWORD_ITERATIONS": "10000"
+    "PASSWORD_ITERATIONS": "10000",
+    // Rows dated before this day stay in the database (and backups) but are not shown on the
+    // website or in the download. Remove the line to show every row again.
+    "HIDE_BEFORE": "2026-03-01"
   }
 }

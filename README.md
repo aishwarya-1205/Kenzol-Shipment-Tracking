@@ -17,7 +17,7 @@ Shipment register, Bill of Lading tracking, reminders and document scanning for 
 | Sign-in | Everyone signs in. Animated harbour scene; the card shakes on a wrong password. |
 | Dashboard | Every register row with quick filters (arriving in 15 days, refunds due, telex pending). Click a row to update cheque amount, cheque issue date, telex, payment and refund status. |
 | Track shipment | Live carrier tracking by BL, plus Export / Import / Local views. Clicking the logo always opens this page. |
-| Shipping agents | Every shipment of one agent. |
+| Shipping agents | Every shipment of one agent. Admins can add, edit and delete agents from the buttons at the top. |
 | Register | Full table, **date-wise by default** (Order menu: Date newest/oldest first, or recently added; rows from a BL sync with no Date yet are placed by their ETD), a filter under every column (dropdowns for short lists, text for the rest), sorting by any heading (click again to reverse), a column picker (Standard / All; columns and order remembered per browser), a row panel with every field and ↑/↓ navigation, Add entry, Sync by BL **or container number**, .xlsx download, cheque total of the rows shown. The Dashboard lists rows date-wise too. |
 | Scan document | Upload a declaration, or **Enter manually** to type the same columns by hand; review the values next to the register row with that Exit No; save. **Documents** tab: every scanned file, filed by month. |
 | Notification history | Every reminder, in two sections, with read / dismissed / resolved state per person. |
@@ -57,10 +57,13 @@ Everyone signs in. Each person is either an admin or a member of one or more tea
 | Team | Enters on an order |
 |---|---|
 | Sales | Raises the EST number (starts the order) |
-| Accounts | Invoice number |
-| Purchase | PM ordered and expected dates, then the PM received date |
+| Purchase | Raises the PO with the PM expected date, then clicks **Product received** (today is saved as the PM received date) |
 | Production | Expected, then actual production date |
 | Dispatch | PL number |
+
+Accounts no longer has an order step, but only Accounts can change an invoice number (and only Purchase a PM ordered date) anywhere in the register.
+
+Each hand-off notifies the next team in the bell's **Orders** tab (Purchase when the EST is raised, Production once the PM is received, Dispatch once production is done), and Production is also told the PM expected date as soon as the PO is raised. A notification clears when its step is entered; order notifications go only to members of that team, not to admins outside it ([worker/index.ts](worker/index.ts), `orderNotifications`).
 
 An order goes through these steps strictly in that order: the **Orders** page shows each person the orders waiting for their team, and the server refuses a step whose earlier steps are not done, or a step entered by another team ([worker/index.ts](worker/index.ts), `ORDER_STEPS`). The values are columns of the order's register row, so a declaration scanned later joins the same row when its EST number is typed on the scan page. Only orders raised on the Orders page follow the steps; older rows with an EST number do not. Only Sales can set or change an EST number anywhere.
 
@@ -106,6 +109,9 @@ The scanner deploys separately (see [Hosting the scanner](#hosting-the-scanner-o
   **The seed wipes the tables**, including edits made in the app (cheque amounts and issue dates, telex and payment status).
 - `scripts/fix-dates.mjs` repairs date cells in the live database in place, without losing app edits (usage at the top of the file).
 - Keep `backend/data/` out of git (it holds the workbook and database backups).
+- `HIDE_BEFORE` in `wrangler.jsonc` (now `2026-03-01`) hides older rows from every page and the download. They stay in the
+  database and the nightly backups, and duplicate checks and BL syncs still see them. A row's date is its Date, or its vessel ETD
+  until it has one. Change or remove the line and deploy to show them again.
 - Deleting a row moves it to `deleted_rows`, so an admin can restore it. Row 445 (an exact copy of row 443, Exit 1-1-55-7-26-4214) was removed this way in November 2026. Ten other Exit Nos appear on more than one row but differ in other columns, so they were left for review.
 
 ## Document scanning
@@ -295,6 +301,7 @@ GET  /api/register/deleted
 GET  /api/audit?q=&limit=&offset=
 GET  /api/users, POST /api/users, POST /api/users/update
 POST /api/agents, POST /api/agents/update, POST /api/agents/merge
+POST /api/agents/delete                      # {"id": 3}; refused while register rows use the agent (merge or deactivate it instead)
 ```
 
 Editable fields for `/api/shipments/update`: `chequeAmount`, `chequeDate` (cheque issue date), `refundStatus` (per row) and

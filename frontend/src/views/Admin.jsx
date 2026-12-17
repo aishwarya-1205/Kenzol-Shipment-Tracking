@@ -129,7 +129,8 @@ function UsersTab({ currentUser }) {
       )}
       <p className="hint muted">
         Everyone can add and edit register entries, update statuses, sync BLs and scan documents. On an order, each team enters only its own step, in this order:
-        Sales raises the EST number, Accounts enters the invoice number, Purchase the PM ordered, expected and received dates, Production the expected and actual production dates, and Dispatch the PL number.
+        Sales raises the EST number, Purchase raises the PO with the date the packaging material is expected and then marks it received, Production enters the expected and actual production dates, and Dispatch the PL number.
+        Each team is notified when an order reaches it, and Production also when the PM is expected and when it arrives. Only Accounts can change an invoice number.
         A person can be in several teams. Admins can do every step, delete rows, manage users and agents, and see this page.
       </p>
     </>
@@ -275,7 +276,8 @@ const ACTION_LABELS = {
   "user.password": "Password changed",
   "agent.create": "Agent added",
   "agent.update": "Agent changed",
-  "agent.merge": "Agents merged"
+  "agent.merge": "Agents merged",
+  "agent.delete": "Agent deleted"
 };
 const AUDIT_PAGE = 100;
 const show = (value) => (value === null || value === undefined || value === "" ? "blank" : String(value));

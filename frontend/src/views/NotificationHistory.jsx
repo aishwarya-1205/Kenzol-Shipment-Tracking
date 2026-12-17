@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Notice, Spinner } from "../components.jsx";
-import { SECTIONS, isUrgent } from "../Notifications.jsx";
-import { apiRequest, formatAmount, formatDate, relativeDays, setNotificationState, timeAgo, updateShipment } from "../lib.js";
+import { KindGlider, SECTIONS, byKind, isUrgent, orderMessage } from "../Notifications.jsx";
+import { TEAM_LABELS, apiRequest, formatAmount, formatDate, relativeDays, setNotificationState, timeAgo, updateShipment } from "../lib.js";
 import { ShipLoader } from "../Animations.jsx";
 
 const stateOf = (item) => (item.resolvedAt ? "resolved" : item.dismissed ? "dismissed" : "open");
@@ -19,9 +19,10 @@ const BADGES = {
   resolved: ["badge-ok", "Resolved"]
 };
 
-export function NotificationHistory({ version, onChanged, onOpenRow }) {
+export function NotificationHistory({ version, onChanged, onOpenRow, onOpenOrder }) {
   const [items, setItems] = useState(null);
   const [tab, setTab] = useState("all");
+  const [kind, setKind] = useState(SECTIONS[0].kind);
   const [busyId, setBusyId] = useState("");
   const [notice, setNotice] = useState(null);
 
@@ -59,13 +60,16 @@ export function NotificationHistory({ version, onChanged, onOpenRow }) {
       <header className="view-head">
         <div>
           <h1>Notification history</h1>
-          <p className="muted">Every arrival and cheque refund alert. Read and dismissed apply only to you.</p>
+          <p className="muted">Every arrival, cheque refund and order alert (orders only for your teams). Read and dismissed apply only to you.</p>
         </div>
       </header>
 
       <Notice notice={notice} onDismiss={() => setNotice(null)} />
 
       <div className="toolbar">
+        <KindGlider className="glider-wide" kind={kind} onChange={setKind}
+          counts={byKind(shown, (l) => l.length)}
+          unread={byKind(shown, (l) => l.some((item) => !item.read && stateOf(item) === "open"))} />
         <div className="tabs" role="tablist" aria-label="Notification state">
           {TABS.map((t) => (
             <button key={t.id} role="tab" aria-selected={tab === t.id} className={tab === t.id ? "on" : ""} onClick={() => setTab(t.id)}>
@@ -76,16 +80,18 @@ export function NotificationHistory({ version, onChanged, onOpenRow }) {
       </div>
 
       {!items && !notice && <ShipLoader size="sm" label="Loading history…" />}
-      {items && <div className="history-columns">{SECTIONS.map((section) => {
+      {items && <div className="history-columns">{SECTIONS.filter((section) => section.kind === kind).map((section) => {
         const list = shown.filter((item) => item.kind === section.kind);
         const refund = section.kind === "refund";
+        const order = section.kind === "order";
         return (
-          <section key={section.kind} className="history-section">
-            <h2>{section.label} <span className="count">{list.length}</span></h2>
+          <section key={section.kind} className="history-section" role="tabpanel" aria-label={section.label}>
             <p className="muted">
-              {refund
-                ? "A reminder starts 30 days after the cheque is issued; the cheque is valid for 45 days."
-                : "Payment reminders for vessels arriving within 15 days."}
+              {order
+                ? "Each team is told when an order reaches its step, and Production when the PM is expected and when it arrives. An alert is resolved once the step is entered."
+                : refund
+                  ? "A reminder starts 30 days after the cheque is issued; the cheque is valid for 45 days."
+                  : "Payment reminders for vessels arriving within 15 days."}
             </p>
             <div className="table-wrap">
               <div className="table-scroll">
@@ -95,7 +101,7 @@ export function NotificationHistory({ version, onChanged, onOpenRow }) {
                       <th>Status</th>
                       <th>Reference</th>
                       <th>Details</th>
-                      {refund ? <><th>Issued</th><th>Reminder from</th><th>Cheque expiry</th></> : <th>ETA</th>}
+                      {order ? <th>Date</th> : refund ? <><th>Issued</th><th>Reminder from</th><th>Cheque expiry</th></> : <th>ETA</th>}
                       <th>First seen</th>
                       <th aria-label="Actions" />
                     </tr>
@@ -110,12 +116,14 @@ export function NotificationHistory({ version, onChanged, onOpenRow }) {
                         <tr key={item.id} className={!item.read && state === "open" ? "is-unread" : ""}>
                           <td><span className={`badge ${tone}`}>{label}</span></td>
                           <td>
-                            <button className="link-btn" onClick={() => onOpenRow(item.row)}>
-                              {refund ? `Cheque ${item.chequeNumber || `on row ${item.row}`}` : item.bl ? `BL ${item.bl}` : `Exit ${item.exitNo || `row ${item.row}`}`}
+                            <button className="link-btn" onClick={() => (order ? onOpenOrder : onOpenRow)(item.row)}>
+                              {order ? `EST ${item.est || `on row ${item.row}`}` : refund ? `Cheque ${item.chequeNumber || `on row ${item.row}`}` : item.bl ? `BL ${item.bl}` : `Exit ${item.exitNo || `row ${item.row}`}`}
                             </button>
                           </td>
-                          <td className="clamp">{[refund ? (item.bl ? `BL ${item.bl}` : item.exitNo) : "", item.consignee, item.agent, refund && item.chequeAmount !== null ? formatAmount(item.chequeAmount) : ""].filter(Boolean).join(" · ")}</td>
-                          {refund ? (
+                          <td className="clamp">{order ? [orderMessage(item), TEAM_LABELS[item.team] || item.team, item.consignee].filter(Boolean).join(" · ") : [refund ? (item.bl ? `BL ${item.bl}` : item.exitNo) : "", item.consignee, item.agent, refund && item.chequeAmount !== null ? formatAmount(item.chequeAmount) : ""].filter(Boolean).join(" · ")}</td>
+                          {order ? (
+                            <td className="nowrap">{item.date ? formatDate(item.date) : <span className="muted">—</span>}</td>
+                          ) : refund ? (
                             <>
                               <td className="nowrap">
                                 <span className="stack">

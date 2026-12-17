@@ -272,6 +272,7 @@ p { margin: 0; }
 /* ---------- Tables ---------- */
 
 .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+.period-filter { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
 .toolbar-group { display: flex; gap: 8px; flex-wrap: wrap; }
 .order-pick { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
 .order-pick .input { width: auto; min-width: 170px; padding-top: 6px; padding-bottom: 6px; }
@@ -436,6 +437,15 @@ p { margin: 0; }
   box-shadow: 0 12px 32px -12px rgb(20 20 22 / 0.22);
 }
 .popover-head { display: flex; flex-direction: column; gap: 2px; padding: 14px 16px; border-bottom: 1px solid var(--line); }
+/* Two-way slider in the bell: the dark thumb glides under the chosen kind. */
+.glider { position: relative; display: grid; grid-template-columns: 1fr 1fr; margin-top: 10px; padding: 3px; border: 1px solid var(--line-strong); border-radius: 999px; background: var(--hover); }
+.glider-thumb { position: absolute; top: 3px; bottom: 3px; left: 3px; width: calc(50% - 3px); border-radius: 999px; background: var(--text); box-shadow: 0 2px 6px -2px rgb(20 20 22 / 0.35); transition: transform 0.28s cubic-bezier(0.3, 1.2, 0.5, 1); }
+.glider button { position: relative; z-index: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 30px; padding: 0 10px; border-radius: 999px; color: var(--muted); font-size: 13px; font-weight: 500; white-space: nowrap; transition: color 0.2s; }
+.glider button:hover { color: var(--text); }
+.glider button.on, .glider button.on .count { color: #fff; }
+.glider-wide { width: min(380px, 100%); margin-top: 0; }
+.glider-hint { margin: 0; padding: 8px 16px; border-bottom: 1px solid var(--line); font-size: 12px; }
+@media (prefers-reduced-motion: reduce) { .glider-thumb, .glider button { transition: none; } }
 .popover-body { overflow-y: auto; }
 .popover-error { padding: 0 16px; }
 
@@ -536,6 +546,7 @@ p { margin: 0; }
 .entry-duplicates { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; margin: 0 20px 12px; padding: 10px 12px; border-left: 3px solid var(--wait); border-radius: 4px; background: var(--wait-soft); font-size: 13px; }
 .entry-duplicates ul { margin: 0; padding-left: 18px; }
 .admin-form .entry-duplicates { margin: 12px 0 0; }
+.raise-form .entry-duplicates { margin: 0; }
 
 /* Notifications */
 .note.is-unread { background: var(--accent-soft); }
@@ -544,11 +555,8 @@ p { margin: 0; }
 .note-section-head { display: flex; flex-direction: column; gap: 1px; margin: 0; padding: 10px 16px 8px; background: var(--surface-2, var(--bg)); border-bottom: 1px solid var(--line); font-size: 12px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
 .note-section-head small { font-size: 12px; font-weight: 400; letter-spacing: 0; text-transform: none; }
 .empty-sm { padding: 14px 16px; text-align: left; font-size: 13px; }
-.history-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; align-items: start; }
+.history-columns { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; align-items: start; }
 .history-section { min-width: 0; }
-@media (max-width: 1100px) {
-  .history-columns { grid-template-columns: minmax(0, 1fr); }
-}
 .history-section h2 { display: flex; align-items: baseline; gap: 8px; margin: 0 0 4px; font-size: 16px; }
 .history-section > .muted { margin: 0 0 10px; }
 .unread-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }

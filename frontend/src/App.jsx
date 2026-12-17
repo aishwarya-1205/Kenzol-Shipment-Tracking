@@ -23,12 +23,13 @@ const SYNC_CHECK_MS = 15 * 1000; // how quickly one person sees another's change
 
 const VIEWS = ["dashboard", "orders", "track", "agents", "register", "scan", "notifications", "admin"];
 
-// Routes live in the hash: #dashboard, #orders, #track, #track/export, #agents, #register, #scan, #scan/documents, #notifications, #admin/users.
+// Routes live in the hash: #dashboard, #orders, #orders/<row> (one order open), #track, #track/export, #agents, #register, #scan, #scan/documents, #notifications, #admin/users.
 function parseRoute(hash = window.location.hash) {
   const [view, sub = ""] = hash.replace(/^#/, "").split("/");
   if (!VIEWS.includes(view)) return { view: "dashboard", sub: "" };
   if (view === "admin") return { view, sub };
   if (view === "scan") return { view, sub: sub === "documents" ? sub : "" };
+  if (view === "orders") return { view, sub: /^\d+$/.test(sub) ? sub : "" };
   return { view, sub: view === "track" && CATEGORIES.some((c) => c.id === sub) ? sub : "" };
 }
 
@@ -57,12 +58,13 @@ function Sidebar({ route, onNavigate, collapsed: collapsedSetting, onToggle, mob
         <nav className="nav" aria-label="Main">
           {items.map(({ view, label, icon: Icon, children, count }) => {
             const active = route.view === view;
+            const here = active && (!route.sub || !children); // an open order is still the Orders page
             return (
               <div key={view}>
                 <button
-                  className={`nav-item ${active && !route.sub ? "active" : ""} ${active ? "in-section" : ""}`}
+                  className={`nav-item ${here ? "active" : ""} ${active ? "in-section" : ""}`}
                   onClick={() => onNavigate(view)}
-                  aria-current={active && !route.sub ? "page" : undefined}
+                  aria-current={here ? "page" : undefined}
                   title={collapsed ? label : undefined}
                 >
                   <Icon size={18} weight={active ? "fill" : "regular"} />
@@ -332,6 +334,8 @@ function Shell({ user, onUserChange, onSignOut }) {
 
   const openRow = useCallback((rowOrShipment) => setDrawerRow(typeof rowOrShipment === "number" ? rowOrShipment : rowOrShipment.row), []);
   const closeDrawer = useCallback(() => setDrawerRow(null), []);
+  // Opens one order on the Orders page (null closes it). Kept in the hash, so Back closes it too.
+  const openOrder = (row) => navigate("orders", row === null || row === undefined ? "" : String(row));
   const drawerShipment = drawerRow !== null ? shipments.data?.shipments.find((s) => s.row === drawerRow) : null;
 
   const track = {
@@ -371,7 +375,7 @@ function Shell({ user, onUserChange, onSignOut }) {
           <div className="topbar-right">
             {healthState && healthState !== "ok" && <span className={`health health-${healthState}`}>{healthText}</span>}
             {healthState === "ok" && <span className="health-dot" title={healthText} aria-label={healthText} />}
-            <NotificationBell data={notifications} onChanged={reloadAll} onOpenRow={openRow} onHistory={() => navigate("notifications")} />
+            <NotificationBell data={notifications} onChanged={reloadAll} onOpenRow={openRow} onOpenOrder={openOrder} onHistory={() => navigate("notifications")} />
             <span className="topbar-user" title={accessLabel(user)}>
               {user.displayName}
               <small className="muted">{accessLabel(user)}</small>
@@ -386,11 +390,11 @@ function Shell({ user, onUserChange, onSignOut }) {
             <p className="form-error">Could not load the register: {shipments.error}</p>
           )}
           {route.view === "dashboard" && <Dashboard data={shipments.data} onOpen={openRow} />}
-          {route.view === "orders" && <OrdersView data={orders.data} error={orders.error} user={user} onReload={reloadAll} onOpenRow={openRow} />}
+          {route.view === "orders" && <OrdersView data={orders.data} error={orders.error} user={user} onReload={reloadAll} onOpenRow={openRow} openOrderRow={route.sub ? Number(route.sub) : null} onOpenOrder={openOrder} />}
           {route.view === "track" && (
             <TrackView category={route.sub} onCategory={(sub) => navigate("track", sub)} data={shipments.data} onOpen={openRow} onTrack={trackFromList} track={track} />
           )}
-          {route.view === "agents" && <AgentsView data={shipments.data} onOpen={openRow} onTrack={trackFromList} />}
+          {route.view === "agents" && <AgentsView data={shipments.data} onOpen={openRow} onTrack={trackFromList} isAdmin={isAdmin} onChanged={reloadAll} />}
           {route.view === "register" && (
             <RegisterView
               excel={excel}
@@ -411,7 +415,7 @@ function Shell({ user, onUserChange, onSignOut }) {
           {route.view === "scan" && (
             <ScanView sub={route.sub} onSub={(sub) => navigate("scan", sub)} version={dataVersion} onOpenRow={openRow} onSaved={reloadAll} onOpenRegister={() => navigate("register")} />
           )}
-          {route.view === "notifications" && <NotificationHistory version={dataVersion} onChanged={reloadAll} onOpenRow={openRow} />}
+          {route.view === "notifications" && <NotificationHistory version={dataVersion} onChanged={reloadAll} onOpenRow={openRow} onOpenOrder={openOrder} />}
           {route.view === "admin" && isAdmin && <AdminView tab={route.sub} onTab={(tab) => navigate("admin", tab)} currentUser={user} onChanged={reloadAll} />}
           {route.view === "admin" && !isAdmin && <p className="empty">Only an admin can open this page.</p>}
         </main>

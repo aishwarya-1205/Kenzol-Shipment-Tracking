@@ -32,3 +32,12 @@
 .access-picker { display: flex; flex-wrap: wrap; gap: 6px 14px; }
 .access-picker .check { gap: 6px; white-space: nowrap; }
 .access-picker .check.is-muted span { color: var(--muted); }
+
+.order-step-receive { align-items: center; }
+.order-step-receive p { flex: 1 1 260px; margin: 0; font-size: 13px; }
+
+/* Order notifications in the bell and the history. */
+.glider.has-3 { grid-template-columns: repeat(3, 1fr); }
+.glider.has-3 .glider-thumb { width: calc((100% - 6px) / 3); }
+.glider.has-3 button { padding: 0 6px; font-size: 12px; }
+.glider-wide.has-3 { width: min(480px, 100%); }
