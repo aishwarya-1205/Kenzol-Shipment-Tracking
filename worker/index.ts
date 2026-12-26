@@ -918,7 +918,9 @@ async function openNotifications(env: Env) {
 //  - the team whose step is next is told the order is waiting for it (Purchase when Sales raises
 //    the EST, Production once the PM is received, Dispatch once production is done, and so on);
 //  - Production is also told the PM expected date as soon as Purchase raises the PO, so it can
-//    plan; a new expected date is a new notification.
+//    plan; a new expected date is a new notification;
+//  - Customs is told once loading is done, to upload the export declaration under the EST; this
+//    clears when a row with that EST has an Exit No.
 function orderNotifications(orders: any[], today: string) {
   const items: any[] = [];
   const dateOf = (value: any) => (value === null || value === undefined ? null : toIsoDate(cleanText(value)));
@@ -929,17 +931,27 @@ function orderNotifications(orders: any[], today: string) {
     if (expected && !received) {
       items.push({ ...base, id: `order:${o.row}:pm-expected:${expected}`, team: "production", event: "pm-expected", date: expected, days: daysBetween(today, expected) });
     }
+    const loaded = dateOf(o.values["LOADING ACTUAL DATE"]);
+    if (loaded && !o.exports.length) {
+      items.push({ ...base, id: `order:${o.row}:export-docs`, team: "customs", event: "export-docs", date: loaded, days: daysBetween(today, loaded) });
+    }
     const step = ORDER_STEPS.find((s) => s.id === o.nextStep);
     if (!step || step.id === "est") continue;
-    // The date that matters to the team now: when the PM should arrive, or when it did.
-    const date = step.id === "pm-received" ? expected : step.id === "production-planned" ? received : null;
+    // The date that matters to the team now: when the PM should arrive or did, or production finished.
+    const date =
+      step.id === "pm-received" ? expected
+      : step.id === "production-planned" ? received
+      : step.id === "loading-planned" ? dateOf(o.values["PRODUCTION ACTUAL DATE"])
+      : step.id === "loading-done" ? dateOf(o.values["LOADING EXPECTED DATE"])
+      : null;
     items.push({ ...base, id: `order:${o.row}:${step.id}`, team: step.team, event: "waiting", step: step.id, stepLabel: step.label, date, days: date ? daysBetween(today, date) : null });
   }
   return items;
 }
 
-// Order notifications are only for the members of their team.
-const forUser = (user: User) => (item: any) => item.kind !== "order" || user.teams.includes(item.team);
+// Order notifications are only for the members of their team; shipping and refund reminders are
+// Customs' (and an admin's).
+const forUser = (user: User) => (item: any) => (item.kind === "order" ? user.teams.includes(item.team) : inTeam(user, "customs"));
 
 // Rows are moved to deleted_rows rather than erased, so an admin can restore them.
 async function deleteRegisterRows(env: Env, user: User, body: any) {
@@ -1026,7 +1038,8 @@ const EXPORT_ORDER = [
   "Date", "Exit No", "TYPE", "EST NUMBER", "CONSIGNEE NAME", "Agent Name",
   "BL NUMBER", "Shipping Line", "point of loading", "Destination", "VESSEL ETD", "VESSEL ETA", "NO. OF CONTAINERS", "Container No",
   "CHEQUE NUMBER", "CHEQUE AMOUNT", "CHEQUE DATE", "REFUND STATUS", "PAYMENT STATUS", "TELEX STATUS",
-  "INVOICE NUMBER", "PM ORDERED DATE", "PM EXPECTED DATE", "PM RECEIVED DATE", "PRODUCTION EXPECTED DATE", "PRODUCTION ACTUAL DATE", "PL NUMBER",
+  "PM ORDERED DATE", "PM EXPECTED DATE", "PM RECEIVED DATE", "PRODUCTION EXPECTED DATE", "PRODUCTION ACTUAL DATE",
+  "LOADING EXPECTED DATE", "LOADING ACTUAL DATE", "PL NUMBER", "INVOICE NUMBER", "INVOICE PAYMENT",
 ];
 // Column widths in characters. Long text wraps inside its own column: without that, Excel lets it
 // run over the empty cells beside it and a value reads as if it belonged to the next columns.
@@ -1036,7 +1049,8 @@ const EXPORT_WIDTH: Record<string, number> = {
   "no. of containers": 11, "container no": 30, "cheque number": 12, "cheque amount": 14, "cheque date": 12,
   "refund status": 12, "payment status": 12, "telex status": 12,
   "invoice number": 16, "pm ordered date": 12, "pm expected date": 12, "pm received date": 12,
-  "production expected date": 12, "production actual date": 12, "pl number": 16,
+  "production expected date": 12, "production actual date": 12, "loading expected date": 12, "loading actual date": 12,
+  "pl number": 16, "invoice payment": 12,
 };
 const AMOUNT_COLUMNS = new Set(["cheque amount"]);
 
@@ -1184,11 +1198,14 @@ const CONTAINER_LINK_DAYS = 60;
 type ScanMatch = {
   target: { rownum: number; data: any; how: "exit" | "est" | "container" } | null;
   linked: { rownum: number; exitNo: string; shared: string[]; values: Record<string, any> } | null;
+  // Rows that already carry this EST number with an Exit No: earlier exports of the same order.
+  sameEst: { rownum: number; exitNo: string }[];
 };
 
 // Which register row a scanned document belongs to:
 //   1. the row with the same Exit No;
-//   2. otherwise the row with the same EST number (an order raised before its declaration);
+//   2. otherwise the row with the same EST number and no Exit No yet (an order raised before its
+//      declaration); once that row has an export, each further export of the EST is a new row;
 //   3. otherwise a row with no Exit No yet that holds the same containers (e.g. added by a BL sync);
 //   4. otherwise a new row.
 // Separately, a nearby row with the same containers and a BL lends its BL, line, ETD and ETA to
@@ -1205,8 +1222,12 @@ function matchScan(rows: RowRec[], headers: string[], exitNo: string, containers
   const byExit = wantedExit ? parsed.find((r) => exitKey(get(r.data, "Exit No")) === wantedExit) : undefined;
   if (byExit) target = { ...byExit, how: "exit" };
   const wantedEst = estKey(est);
-  const byEst = !target && wantedEst ? parsed.find((r) => estKey(get(r.data, "EST NUMBER")) === wantedEst) : undefined;
+  const withEst = wantedEst ? parsed.filter((r) => estKey(get(r.data, "EST NUMBER")) === wantedEst) : [];
+  const byEst = !target ? withEst.find((r) => isBlankCell(get(r.data, "Exit No"))) : undefined;
   if (byEst) target = { ...byEst, how: "est" };
+  const sameEst = withEst
+    .filter((r) => r.rownum !== target?.rownum && !isBlankCell(get(r.data, "Exit No")))
+    .map((r) => ({ rownum: r.rownum, exitNo: cleanText(get(r.data, "Exit No")) }));
 
   const near = (data: any) => {
     // Rows added by a BL sync have no Date; their sailing date stands in.
@@ -1238,7 +1259,7 @@ function matchScan(rows: RowRec[], headers: string[], exitNo: string, containers
       linked = { rownum: source.r.rownum, exitNo: cleanText(get(source.r.data, "Exit No")), shared: source.shared, values };
     }
   }
-  return { target, linked };
+  return { target, linked, sameEst };
 }
 
 // The scanner sleeps when unused (Cloud Run scales it to zero) and takes about a minute to start.
@@ -1296,9 +1317,9 @@ async function scanDocument(request: Request, env: Env, user: User) {
 
   const { headers } = await loadHeaders(env);
   const fields = payload.register || {};
-  const { target, linked } = matchScan(await loadRows(env), headers, cleanText(fields["Exit No"]?.value), fields["Container No"]?.value, fields["Date"]?.value, fields["EST NUMBER"]?.value);
+  const { target, linked, sameEst } = matchScan(await loadRows(env), headers, cleanText(fields["Exit No"]?.value), fields["Container No"]?.value, fields["Date"]?.value, fields["EST NUMBER"]?.value);
   const documentId = await recordDocument(env, user, payload, cleanText(fields["Exit No"]?.value));
-  return { filename: payload.filename, pages: payload.pages, text: payload.text, tables: payload.tables, fields, existing: target, linked, documentId, isDeclaration: payload.isDeclaration !== false };
+  return { filename: payload.filename, pages: payload.pages, text: payload.text, tables: payload.tables, fields, existing: target, linked, sameEst, documentId, isDeclaration: payload.isDeclaration !== false };
 }
 
 // For values typed in by hand instead of scanned: which register row they would go to, so the
@@ -1306,8 +1327,8 @@ async function scanDocument(request: Request, env: Env, user: User) {
 async function matchManual(env: Env, body: any) {
   const exitNo = typeof body?.exitNo === "string" ? body.exitNo.trim().slice(0, 80) : "";
   const { headers } = await loadHeaders(env);
-  const { target, linked } = matchScan(await loadRows(env), headers, exitNo, body?.containers, body?.date, body?.est);
-  return { existing: target, linked };
+  const { target, linked, sameEst } = matchScan(await loadRows(env), headers, exitNo, body?.containers, body?.date, body?.est);
+  return { existing: target, linked, sameEst };
 }
 
 // Adds the reviewed values to the row the document belongs to (see matchScan), or starts a new
@@ -1324,7 +1345,14 @@ async function saveScan(env: Env, user: User, body: any) {
   const hm = headerMapOf(headers);
   const blHeader = hm.get("bl number");
   const named = (column: string) => hm.get(column.toLowerCase()) ?? column;
-  const { target: existing, linked } = matchScan(await loadRows(env), headers, exitNo, body?.containers, body?.date, body?.est);
+  const rows = await loadRows(env);
+  const { target: existing, linked } = matchScan(rows, headers, exitNo, body?.containers, body?.date, body?.est);
+  // An EST number that belongs to an order may be put on an export by Customs too: that files the
+  // declaration under the order (a further export of the same EST gets a row of its own). Only
+  // Sales may type an EST number that is not an order's.
+  const orderEst = "EST NUMBER" in updates && (await orderRowForEst(env, rows, hm, updates["EST NUMBER"])) !== null;
+  const asLinked = (before: any) =>
+    orderEst && isBlankCell(cellOf(before, hm, "EST NUMBER")) ? { ...before, [named("EST NUMBER")]: updates["EST NUMBER"] } : before;
 
   // The review screen showed which row this goes to; if the register has moved on, ask again.
   const expected = Number.isInteger(body?.expectRow) ? body.expectRow : null;
@@ -1343,15 +1371,15 @@ async function saveScan(env: Env, user: User, body: any) {
     const before = { ...existing.data };
     if (existing.how !== "exit") existing.data[named("Exit No")] = exitNo;
     for (const [column, value] of Object.entries(updates)) existing.data[named(column)] = value;
-    checkOrderChange(user, hm, before, existing.data, await isOrderRow(env, rownum));
+    checkOrderChange(user, hm, asLinked(before), existing.data, await isOrderRow(env, rownum));
     stmts.push(saveRowStmt(env, rownum, existing.data, blHeader));
     stmts.push(auditStmt(env, user, "row.update", rownum, `Updated row ${rownum} ${origin}${source}`, diffFields(before, existing.data)));
   } else {
     rownum = await nextRownum(env);
     const data: Record<string, any> = { [named("Exit No")]: exitNo };
     for (const [column, value] of Object.entries(updates)) data[named(column)] = value;
-    checkOrderChange(user, hm, {}, data, false);
-    if ("EST NUMBER" in updates) rejectTakenEst(await loadRows(env), hm, updates["EST NUMBER"]);
+    checkOrderChange(user, hm, asLinked({}), data, false);
+    if ("EST NUMBER" in updates && !orderEst) rejectTakenEst(rows, hm, updates["EST NUMBER"]);
     stmts.push(
       env.DB.prepare("INSERT INTO rows(rownum, bl_key, data) VALUES (?, ?, ?)").bind(rownum, blHeader ? blKeyOf(data[blHeader]) : "", JSON.stringify(data)),
       auditStmt(env, user, "row.create", rownum, `Added row ${rownum} ${origin}${source}`, diffFields({}, data))
@@ -1543,12 +1571,15 @@ function rowLabel(data: any): string {
 /* ------------------------------------------------------------------ */
 
 // The teams a person can belong to (several are allowed). An admin may do every team's steps.
+// Customs has no order step: it runs the shipment side (register, tracking, scanned declarations,
+// cheque refunds, arrival reminders) and files each order's export declarations under its EST.
 const TEAMS = [
+  { id: "customs", label: "Customs", does: "Uploads export declarations, tracks shipments and chases cheque refunds" },
   { id: "sales", label: "Sales", does: "Raises the EST number" },
-  { id: "accounts", label: "Accounts", does: "Enters the invoice number in the register" },
-  { id: "purchase", label: "Purchase", does: "Raises the PO with the PM expected date, then marks the PM received" },
+  { id: "purchase", label: "Purchase", does: "Raises the PO with the PM expected date, then enters the date the PM is received" },
   { id: "production", label: "Production", does: "Enters the expected and actual production dates" },
-  { id: "dispatch", label: "Dispatch", does: "Enters the PL number" },
+  { id: "dispatch", label: "Dispatch", does: "Enters the expected and actual loading dates and the PL number" },
+  { id: "accounts", label: "Accounts", does: "Enters the invoice number, then whether payment is received" },
 ];
 const TEAM_IDS = TEAMS.map((t) => t.id);
 const teamLabel = (id: string) => TEAMS.find((t) => t.id === id)?.label ?? id;
@@ -1558,32 +1589,50 @@ const parseTeams = (text: any) => String(text || "").split(",").filter((t) => TE
 // it is complete (all its columns filled), and cleared only while no later step has anything.
 // The values are columns of the order's register row, so the declaration, containers and cheque
 // scanned later go on the same row. Purchase's PO gives the date the packaging material (PM) is
-// expected at the plant; "PM received" is stamped with the day Purchase marks it received.
-const ORDER_STEPS = [
+// expected at the plant; Purchase then enters the day the PM was received. The last step is the
+// customer's payment against the invoice: it is done only once Accounts marks it Received
+// ("Pending" is recorded, and the order keeps waiting for Accounts). INVOICE PAYMENT is not the
+// register's PAYMENT STATUS, which is the payment to the shipping line.
+const PAYMENT_CHOICES = ["Received", "Pending"];
+const ORDER_STEPS: { id: string; team: string; label: string; columns: string[]; doneWhen?: string }[] = [
   { id: "est", team: "sales", label: "EST number", columns: ["EST NUMBER"] },
   { id: "pm-ordered", team: "purchase", label: "PO raised", columns: ["PM EXPECTED DATE"] },
   { id: "pm-received", team: "purchase", label: "PM received", columns: ["PM RECEIVED DATE"] },
   { id: "production-planned", team: "production", label: "Production planned", columns: ["PRODUCTION EXPECTED DATE"] },
   { id: "production-done", team: "production", label: "Production done", columns: ["PRODUCTION ACTUAL DATE"] },
+  { id: "loading-planned", team: "dispatch", label: "Loading planned", columns: ["LOADING EXPECTED DATE"] },
+  { id: "loading-done", team: "dispatch", label: "Loading done", columns: ["LOADING ACTUAL DATE"] },
   { id: "pl", team: "dispatch", label: "PL number", columns: ["PL NUMBER"] },
+  { id: "invoice", team: "accounts", label: "Invoice number", columns: ["INVOICE NUMBER"] },
+  { id: "payment", team: "accounts", label: "Payment", columns: ["INVOICE PAYMENT"], doneWhen: "Received" },
 ];
 const ORDER_COLUMNS = ORDER_STEPS.flatMap((s) => s.columns);
-const ORDER_DATE_COLUMNS = ["PM ORDERED DATE", "PM EXPECTED DATE", "PM RECEIVED DATE", "PRODUCTION EXPECTED DATE", "PRODUCTION ACTUAL DATE"];
+const ORDER_DATE_COLUMNS = ["PM ORDERED DATE", "PM EXPECTED DATE", "PM RECEIVED DATE", "PRODUCTION EXPECTED DATE", "PRODUCTION ACTUAL DATE", "LOADING EXPECTED DATE", "LOADING ACTUAL DATE"];
 
 // Register columns a team owns that are not an order step: only that team may change them, on any row.
 const TEAM_COLUMNS = [
-  { team: "accounts", label: "invoice number", column: "INVOICE NUMBER" },
   { team: "purchase", label: "PM ordered date", column: "PM ORDERED DATE" },
 ];
 
 const teamsOf = (user: User) => (user.role === "admin" ? TEAM_IDS : user.teams);
 const inTeam = (user: User, team: string) => teamsOf(user).includes(team);
 
+// The shipment side of the site (register, tracking, scanning, documents, refunds) is Customs'.
+function requireCustoms(user: User) {
+  if (!inTeam(user, "customs")) throw new HttpError(403, "Only Customs can open this page.");
+}
+
 const cellOf = (data: any, hm: Map<string, string>, column: string) => data[hm.get(column.toLowerCase()) ?? column];
 const estKey = (value: any) => (isBlankCell(value) ? "" : cleanText(value).toUpperCase().replace(/\s+/g, ""));
 
-// Each step's state on a row: done when all its columns are filled.
-const stepsDone = (data: any, hm: Map<string, string>) => ORDER_STEPS.map((step) => step.columns.every((c) => !isBlankCell(cellOf(data, hm, c))));
+// Each step's state on a row: done when all its columns are filled (or, for the payment, Received).
+const stepsDone = (data: any, hm: Map<string, string>) =>
+  ORDER_STEPS.map((step) =>
+    step.columns.every((c) => {
+      const value = cellOf(data, hm, c);
+      return step.doneWhen ? cleanText(value).toLowerCase() === step.doneWhen.toLowerCase() : !isBlankCell(value);
+    })
+  );
 
 const isOrderRow = async (env: Env, rownum: number) => Boolean(await env.DB.prepare("SELECT 1 FROM orders WHERE rownum = ?").bind(rownum).first());
 
@@ -1629,6 +1678,11 @@ function orderValue(column: string, raw: any): any {
   }
   // As the entry form stores it: a plain number as a number (004598 -> 4598), anything else as text.
   if (column === "EST NUMBER") return /^\d{1,15}$/.test(value) ? Number(value) : value;
+  if (column === "INVOICE PAYMENT") {
+    const choice = PAYMENT_CHOICES.find((c) => c.toLowerCase() === value.toLowerCase());
+    if (!choice) throw new HttpError(422, `Payment must be ${PAYMENT_CHOICES.join(" or ")}.`);
+    return choice;
+  }
   return value;
 }
 
@@ -1639,18 +1693,37 @@ function rejectTakenEst(rows: RowRec[], hm: Map<string, string>, est: any, ignor
   if (other) throw new HttpError(409, `EST ${cleanText(est)} is already in the register, on row ${other.rownum}.`);
 }
 
-// Every order with its step values and the step it is waiting for.
+// Every order with its step values, the step it is waiting for, and its exports: each register row
+// with the order's EST number and an Exit No (the order's own row, and one more row per further
+// export declaration Customs files under the same EST).
 async function loadOrders(env: Env) {
   const { headers } = await loadHeaders(env);
   const hm = headerMapOf(headers);
   const { results } = await env.DB.prepare(
     "SELECT o.rownum, o.raised_at, o.raised_by, r.data FROM orders o JOIN rows r ON r.rownum = o.rownum ORDER BY o.raised_at DESC"
   ).all();
+  const textOf = (data: any, column: string) => (isBlankCell(cellOf(data, hm, column)) ? "" : cleanText(cellOf(data, hm, column)));
+  const exportsByEst = new Map<string, any[]>();
+  for (const r of await loadRows(env)) {
+    const data = JSON.parse(r.data);
+    const key = estKey(cellOf(data, hm, "EST NUMBER"));
+    if (!key || !textOf(data, "Exit No")) continue;
+    const list = exportsByEst.get(key) ?? [];
+    list.push({
+      row: r.rownum,
+      exitNo: textOf(data, "Exit No"),
+      date: toIsoDate(textOf(data, "Date")) ?? null,
+      bl: textOf(data, "BL NUMBER"),
+      containers: textOf(data, "Container No"),
+      destination: textOf(data, "Destination"),
+    });
+    exportsByEst.set(key, list);
+  }
   return (results || []).map((r: any) => {
     const data = JSON.parse(r.data);
     const done = stepsDone(data, hm);
     const next = ORDER_STEPS.find((_, i) => !done[i]) ?? null;
-    const text = (column: string) => (isBlankCell(cellOf(data, hm, column)) ? "" : cleanText(cellOf(data, hm, column)));
+    const text = (column: string) => textOf(data, column);
     return {
       row: r.rownum,
       raisedAt: r.raised_at,
@@ -1662,8 +1735,18 @@ async function loadOrders(env: Env) {
       done,
       nextStep: next?.id ?? null,
       waitingFor: next?.team ?? null,
+      exports: (exportsByEst.get(estKey(cellOf(data, hm, "EST NUMBER"))) ?? []).sort((a, b) => a.row - b.row),
     };
   });
+}
+
+// The order (its register row) an EST number belongs to, if any.
+async function orderRowForEst(env: Env, rows: RowRec[], hm: Map<string, string>, est: any): Promise<number | null> {
+  const key = estKey(est);
+  if (!key) return null;
+  const { results } = await env.DB.prepare("SELECT rownum FROM orders").all();
+  const orderRows = new Set((results || []).map((o: any) => o.rownum));
+  return rows.find((r) => orderRows.has(r.rownum) && estKey(cellOf(JSON.parse(r.data), hm, "EST NUMBER")) === key)?.rownum ?? null;
 }
 
 async function listOrders(env: Env, user: User) {
@@ -2020,6 +2103,12 @@ async function updateUser(env: Env, admin: User, body: any) {
     sets.push("role = ?");
     binds.push(body.role);
     said.push(body.role === "admin" ? "made admin" : "no longer admin");
+  }
+  if (typeof body.displayName === "string" && body.displayName.trim() && body.displayName.trim().slice(0, 80) !== target.display_name) {
+    const displayName = body.displayName.trim().slice(0, 80);
+    sets.push("display_name = ?");
+    binds.push(displayName);
+    said.push(`name to ${displayName}`);
   }
   const role = body.role ?? target.role;
   if (body.teams !== undefined) {
@@ -2455,26 +2544,34 @@ async function route(request: Request, env: Env, url: URL): Promise<Response> {
   if (method === "GET") {
     switch (pathname) {
       case "/api/carriers":
+        requireCustoms(user);
         return json({
           carriers: Object.entries(carrierScac(env)).map(([name, sealine]) => ({ name, sealine, configured: true })),
           autoDetectAvailable: true,
           note: "MCL appears only after the MCL_SCAC secret is set with a verified provider sealine code.",
         });
       case "/api/track":
+        requireCustoms(user);
         return json(
           await trackShipment(env, queryParam(url, "bl_number", 5, 80), url.searchParams.get("carrier"))
         );
       case "/api/track/container":
+        requireCustoms(user);
         return json(await lookupContainer(env, queryParam(url, "number", 11, 20)));
       case "/api/sealines":
+        requireCustoms(user);
         return json(await getSealines(env));
       case "/api/scan/ready":
+        requireCustoms(user);
         return json(await scannerReady(env));
       case "/api/excel":
+        requireCustoms(user);
         return json(await excelSummary(env, url.searchParams.get("view") === "all"));
       case "/api/excel/download":
+        requireCustoms(user);
         return downloadExcel(env, (url.searchParams.get("format") || "xlsx").toLowerCase());
       case "/api/shipments":
+        requireCustoms(user);
         return json(await listShipments(env));
       case "/api/sync":
         return json({ version: (await env.DB.prepare("SELECT value FROM meta WHERE key = 'modified_at'").first())?.value ?? null });
@@ -2483,14 +2580,17 @@ async function route(request: Request, env: Env, url: URL): Promise<Response> {
       case "/api/notifications/history":
         return json(await notificationHistory(env, user));
       case "/api/register/row":
+        requireCustoms(user);
         return json(await getEntry(env, Number(queryParam(url, "row", 1, 12))));
       case "/api/agents":
         return json(await listAgents(env));
       case "/api/orders":
         return json(await listOrders(env, user));
       case "/api/documents":
+        requireCustoms(user);
         return json(await listDocuments(env));
       case "/api/documents/file":
+        requireCustoms(user);
         return documentFile(env, url.searchParams.get("id") || "", url.searchParams.get("download") === "1");
       case "/api/register/deleted":
         requireAdmin(user);
@@ -2505,22 +2605,29 @@ async function route(request: Request, env: Env, url: URL): Promise<Response> {
   } else if (method === "POST") {
     switch (pathname) {
       case "/api/update-excel":
+        requireCustoms(user);
         return json(
           await updateExcel(env, user, queryParam(url, "bl_number", 5, 80), url.searchParams.get("carrier"))
         );
       case "/api/shipments/update":
+        requireCustoms(user);
         return json(await updateShipment(env, user, await readJson(request)));
       case "/api/register/create":
+        requireCustoms(user);
         return json(await createEntry(env, user, await readJson(request)));
       case "/api/register/update":
+        requireCustoms(user);
         return json(await updateEntry(env, user, await readJson(request)));
       case "/api/notifications/state":
         return json(await setNotificationState(env, user, await readJson(request)));
       case "/api/scan":
+        requireCustoms(user);
         return json(await scanDocument(request, env, user));
       case "/api/scan/match":
+        requireCustoms(user);
         return json(await matchManual(env, await readJson(request)));
       case "/api/scan/save":
+        requireCustoms(user);
         return json(await saveScan(env, user, await readJson(request)));
       case "/api/orders/create":
         return json(await createOrder(env, user, await readJson(request)));

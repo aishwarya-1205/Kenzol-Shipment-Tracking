@@ -10,20 +10,26 @@ export const SECTIONS = [
   { kind: "order", label: "Orders" }
 ];
 
-const TEAM_NAMES = { sales: "Sales", accounts: "Accounts", purchase: "Purchase", production: "Production", dispatch: "Dispatch" };
+const TEAM_NAMES = { customs: "Customs", sales: "Sales", purchase: "Purchase", production: "Production", dispatch: "Dispatch", accounts: "Accounts" };
 
 // What an order notification says, by what happened:
 //  - pm-expected: Purchase raised the PO, so Production learns when the PM should arrive;
+//  - export-docs: loading is done, so Customs uploads the export declaration under the EST;
 //  - waiting: the order has reached the team's step.
 export function orderMessage(item) {
   const on = (date) => formatDate(date, { short: true });
   if (item.event === "pm-expected") return `PO raised: PM expected at the plant ${on(item.date)}${item.days !== null && item.days !== undefined ? `, ${relativeDays(item.days)}` : ""}`;
+  if (item.event === "export-docs") return `Loading done${item.date ? ` ${on(item.date)}` : ""}: upload the export declaration`;
   switch (item.step) {
     case "pm-ordered": return "New EST: raise the PO and enter the PM expected date";
     case "pm-received": return `Mark the PM received when it arrives${item.date ? ` (expected ${on(item.date)})` : ""}`;
     case "production-planned": return `PM received${item.date ? ` ${on(item.date)}` : ""}: enter the production expected date`;
     case "production-done": return "Enter the date production is done";
-    case "pl": return "Production done: enter the PL number";
+    case "loading-planned": return `Production done${item.date ? ` ${on(item.date)}` : ""}: enter the expected loading date`;
+    case "loading-done": return `Enter the date loading is done${item.date ? ` (expected ${on(item.date)})` : ""}`;
+    case "pl": return "Loading done: enter the PL number";
+    case "invoice": return "PL number entered: enter the invoice number";
+    case "payment": return "Invoice raised: mark the payment received or pending";
     default: return `Waiting for ${TEAM_NAMES[item.team] || item.team}: ${item.stepLabel}`;
   }
 }

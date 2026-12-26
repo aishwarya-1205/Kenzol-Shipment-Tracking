@@ -33,8 +33,18 @@
 .access-picker .check { gap: 6px; white-space: nowrap; }
 .access-picker .check.is-muted span { color: var(--muted); }
 
-.order-step-receive { align-items: center; }
-.order-step-receive p { flex: 1 1 260px; margin: 0; font-size: 13px; }
+.order-step-hint { flex: 1 1 100%; margin: 0; font-size: 13px; }
+
+/* Export declarations filed under an order's EST. */
+.order-exports { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 12px; }
+.order-exports-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.order-exports p { margin: 0; font-size: 13px; }
+.order-export-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.order-export-list li { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; font-size: 13px; }
+.order-export-list li .link-btn { margin-left: auto; }
+
+/* The order status board: every date and number, one order per line. */
+.order-board th, .order-board td { white-space: nowrap; }
 
 /* Order notifications in the bell and the history. */
 .glider.has-3 { grid-template-columns: repeat(3, 1fr); }

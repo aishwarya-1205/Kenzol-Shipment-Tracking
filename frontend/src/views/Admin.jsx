@@ -67,6 +67,13 @@ function UsersTab({ currentUser }) {
     }
   }
 
+  function rename(user) {
+    const next = window.prompt(`Name shown for ${user.username}. They still sign in as ${user.username}.`, user.displayName);
+    if (next && next.trim() && next.trim() !== user.displayName) {
+      run(() => post("/api/users/update", { id: user.id, displayName: next.trim() }), `${user.username} is now shown as ${next.trim()}.`);
+    }
+  }
+
   function resetPassword(user) {
     const password = window.prompt(`Temporary password for ${user.username} (at least 10 characters). They must change it at next sign-in.`);
     if (password) run(() => post("/api/users/update", { id: user.id, password }), `Password reset for ${user.username}.`);
@@ -115,6 +122,7 @@ function UsersTab({ currentUser }) {
                     </td>
                     <td><span className={`badge ${user.active ? "badge-ok" : ""}`}>{user.active ? "Active" : "Disabled"}</span></td>
                     <td className="cell-action">
+                      <button className="btn btn-sm" disabled={busy} onClick={() => rename(user)}>Rename</button>
                       <button className="btn btn-sm" disabled={busy} onClick={() => resetPassword(user)}>Reset password</button>
                       <button className="btn btn-sm" disabled={busy} onClick={() => run(() => post("/api/users/update", { id: user.id, active: !user.active }), `${user.username} ${user.active ? "disabled" : "enabled"}.`)}>
                         {user.active ? "Disable" : "Enable"}
@@ -128,10 +136,11 @@ function UsersTab({ currentUser }) {
         </div>
       )}
       <p className="hint muted">
-        Everyone can add and edit register entries, update statuses, sync BLs and scan documents. On an order, each team enters only its own step, in this order:
-        Sales raises the EST number, Purchase raises the PO with the date the packaging material is expected and then marks it received, Production enters the expected and actual production dates, and Dispatch the PL number.
-        Each team is notified when an order reaches it, and Production also when the PM is expected and when it arrives. Only Accounts can change an invoice number.
-        A person can be in several teams. Admins can do every step, delete rows, manage users and agents, and see this page.
+        Customs runs the shipment side: the dashboard, tracking, the register, scanned declarations, cheque refunds and arrival reminders. It also uploads each order's export declarations from its EST number (one EST can have several).
+        The other teams see Orders, where each enters only its own step, in this order: Sales the EST number; Purchase the PO with the expected PM date, then the date the PM is received;
+        Production the expected and actual production dates; Dispatch the expected and actual loading dates and the PL number; Accounts the invoice number, then payment received or pending.
+        Each team is notified when an order reaches it, Production also when the PM is expected, and Customs once loading is done. Everyone can see the Order status board.
+        A person can be in several teams. Admins can do everything, delete rows, manage users and agents, and see this page.
       </p>
     </>
   );

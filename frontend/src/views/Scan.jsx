@@ -41,6 +41,8 @@ const COLUMNS = [
   "VESSEL ETD", "VESSEL ETA", "BL NUMBER", "CHEQUE AMOUNT", "CHEQUE DATE"
 ];
 const DATE_COLUMNS = new Set(["Date", "VESSEL ETD", "VESSEL ETA", "CHEQUE DATE"]);
+// An order's "Upload export declaration" button opens this page with the order's EST number.
+const withEst = (values, est) => (est ? { ...values, "EST NUMBER": est } : values);
 const NUMBER_COLUMNS = new Set(["NO. OF CONTAINERS", "CHEQUE AMOUNT"]);
 
 const asText = (value) => (value === null || value === undefined ? "" : String(value).trim());
@@ -66,7 +68,7 @@ function initialReview(result) {
   return { values, selected };
 }
 
-export function ScanView({ onSaved, onOpenRegister, sub, onSub, version, onOpenRow }) {
+export function ScanView({ onSaved, onOpenRegister, sub, onSub, version, onOpenRow, presetEst = "", onPresetUsed }) {
   const inputRef = useRef(null);
   const [over, setOver] = useState(false);
   const [scanning, setScanning] = useState(false);
@@ -102,9 +104,9 @@ export function ScanView({ onSaved, onOpenRegister, sub, onSub, version, onOpenR
       awakeAt = Date.now();
       const review = initialReview(payload);
       // Kept so the scan's own match comes back if an EST typed meanwhile is cleared again.
-      setResult({ ...payload, scanMatch: { existing: payload.existing, linked: payload.linked } });
-      setValues(review.values);
-      setSelected(review.selected);
+      setResult({ ...payload, scanMatch: { existing: payload.existing, linked: payload.linked, sameEst: payload.sameEst } });
+      setValues(withEst(review.values, presetEst));
+      setSelected(presetEst ? { ...review.selected, "EST NUMBER": true } : review.selected);
       setCopyVoyage(true);
     } catch (err) {
       setNotice({ type: "error", title: "The document was not scanned", text: err.message });
@@ -124,8 +126,8 @@ export function ScanView({ onSaved, onOpenRegister, sub, onSub, version, onOpenR
       existing: null,
       linked: null
     });
-    setValues(Object.fromEntries(COLUMNS.map((column) => [column, ""])));
-    setSelected({});
+    setValues(withEst(Object.fromEntries(COLUMNS.map((column) => [column, ""])), presetEst));
+    setSelected(presetEst ? { "EST NUMBER": true } : {});
     setCopyVoyage(true);
   }
 
@@ -137,18 +139,18 @@ export function ScanView({ onSaved, onOpenRegister, sub, onSub, version, onOpenR
   const matchKey = manual || typedEst ? JSON.stringify([asText(values["Exit No"]), asText(values["Container No"]), asText(values["Date"]), typedEst]) : "";
   useEffect(() => {
     if (!matchKey) {
-      setResult((prev) => (prev && !prev.manual && prev.scanMatch ? { ...prev, existing: prev.scanMatch.existing, linked: prev.scanMatch.linked } : prev));
+      setResult((prev) => (prev && !prev.manual && prev.scanMatch ? { ...prev, existing: prev.scanMatch.existing, linked: prev.scanMatch.linked, sameEst: prev.scanMatch.sameEst } : prev));
       return undefined;
     }
     const [exitNo, containers, date, est] = JSON.parse(matchKey);
     if (!exitNo && !containers && !est) {
-      setResult((prev) => (prev ? { ...prev, existing: null, linked: null } : prev));
+      setResult((prev) => (prev ? { ...prev, existing: null, linked: null, sameEst: [] } : prev));
       return undefined;
     }
     let live = true;
     const timer = setTimeout(() => {
       apiRequest("/api/scan/match", { method: "POST", body: JSON.stringify({ exitNo, containers, date, est }) })
-        .then((match) => { if (live) setResult((prev) => (prev ? { ...prev, existing: match.existing, linked: match.linked } : prev)); })
+        .then((match) => { if (live) setResult((prev) => (prev ? { ...prev, existing: match.existing, linked: match.linked, sameEst: match.sameEst } : prev)); })
         .catch(() => {});
     }, 400);
     return () => { live = false; clearTimeout(timer); };
@@ -209,6 +211,7 @@ export function ScanView({ onSaved, onOpenRegister, sub, onSub, version, onOpenR
         text: payload.fieldsUpdated.join(", ")
       });
       setResult(null);
+      onPresetUsed?.();
       await onSaved();
     } catch (err) {
       setNotice({ type: "error", title: "The register was not updated", text: err.message });
@@ -235,6 +238,13 @@ export function ScanView({ onSaved, onOpenRegister, sub, onSub, version, onOpenR
       </header>
 
       {sub === "documents" ? <DocumentsView version={version} onOpenRow={onOpenRow} /> : (<>
+
+      {presetEst && !result && (
+        <p className="muted">
+          <strong>Export declaration for EST {presetEst}.</strong> Scan or enter it: the EST number is filled in, and saving adds it to that order.{" "}
+          <button className="link-btn" onClick={() => onPresetUsed?.()}>Not for this order</button>
+        </p>
+      )}
 
       <div
         className={`scan-drop ${over ? "is-over" : ""}`}
@@ -274,6 +284,11 @@ export function ScanView({ onSaved, onOpenRegister, sub, onSub, version, onOpenR
             {existing?.how === "est" && `Row ${existing.rownum} is the order with this EST number, so this document is saved there, with its Exit No. Tick a value to replace what is there.`}
             {existing?.how === "container" && `Row ${existing.rownum} has the same containers and no Exit No yet, so this document is saved there, with its Exit No. Tick a value to replace what is there.`}
           </p>
+          {!existing && result.sameEst?.length > 0 && (
+            <p className="muted">
+              EST {typedEst} already has {result.sameEst.length === 1 ? "an export" : `${result.sameEst.length} exports`} ({result.sameEst.map((r) => `Exit ${r.exitNo}, row ${r.rownum}`).join("; ")}). This one is saved as another row under the same EST.
+            </p>
+          )}
           {linked && (
             <label className="check scan-link">
               <input type="checkbox" checked={copyVoyage} onChange={(event) => setCopyVoyage(event.target.checked)} />

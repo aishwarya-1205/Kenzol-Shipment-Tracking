@@ -36,7 +36,10 @@ const META = {
   "PM RECEIVED DATE": { label: "PM received", kind: "date" },
   "PRODUCTION EXPECTED DATE": { label: "Production expected", kind: "date" },
   "PRODUCTION ACTUAL DATE": { label: "Production done", kind: "date" },
-  "PL NUMBER": { label: "PL no.", kind: "mono" }
+  "LOADING EXPECTED DATE": { label: "Loading expected", kind: "date" },
+  "LOADING ACTUAL DATE": { label: "Loading done", kind: "date" },
+  "PL NUMBER": { label: "PL no.", kind: "mono" },
+  "INVOICE PAYMENT": { label: "Invoice payment", kind: "status" }
 };
 
 // The everyday set: who, which voyage, and the money.
@@ -50,7 +53,7 @@ const GROUPS = [
   { title: "Declaration", keys: ["Date", "Exit No", "TYPE", "EST NUMBER", "CONSIGNEE NAME", "Agent Name"] },
   { title: "Voyage", keys: ["BL NUMBER", "Shipping Line", "point of loading", "Destination", "VESSEL ETD", "VESSEL ETA", "NO. OF CONTAINERS", "Container No"] },
   { title: "Cheque and payment", keys: ["CHEQUE NUMBER", "CHEQUE AMOUNT", "CHEQUE DATE", "REFUND STATUS", "PAYMENT STATUS", "TELEX STATUS"] },
-  { title: "Order", keys: ["INVOICE NUMBER", "PM ORDERED DATE", "PM EXPECTED DATE", "PM RECEIVED DATE", "PRODUCTION EXPECTED DATE", "PRODUCTION ACTUAL DATE", "PL NUMBER"] }
+  { title: "Order", keys: ["INVOICE NUMBER", "PM ORDERED DATE", "PM EXPECTED DATE", "PM RECEIVED DATE", "PRODUCTION EXPECTED DATE", "PRODUCTION ACTUAL DATE", "LOADING EXPECTED DATE", "LOADING ACTUAL DATE", "PL NUMBER", "INVOICE PAYMENT"] }
 ];
 
 const COLUMNS_KEY = "kenzol-register-columns";

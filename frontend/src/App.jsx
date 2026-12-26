@@ -4,7 +4,7 @@ import { ShipmentDrawer } from "./components.jsx";
 import { EntryForm } from "./EntryForm.jsx";
 import { LoginPage, PasswordForm } from "./Login.jsx";
 import { NotificationBell } from "./Notifications.jsx";
-import { CATEGORIES, accessLabel, apiRequest, inTeam, readStorage, writeStorage } from "./lib.js";
+import { CATEGORIES, accessLabel, apiRequest, inTeam, isCustoms, readStorage, writeStorage } from "./lib.js";
 import { AdminView } from "./views/Admin.jsx";
 import { AgentsView } from "./views/Agents.jsx";
 import { Dashboard } from "./views/Dashboard.jsx";
@@ -22,6 +22,8 @@ const NOTIFICATION_CHECK_MS = 60 * 60 * 1000;
 const SYNC_CHECK_MS = 15 * 1000; // how quickly one person sees another's change
 
 const VIEWS = ["dashboard", "orders", "track", "agents", "register", "scan", "notifications", "admin"];
+// The shipment side of the site, which only Customs (and an admin) sees. Everyone else works on Orders.
+const CUSTOMS_VIEWS = new Set(["dashboard", "track", "agents", "register", "scan"]);
 
 // Routes live in the hash: #dashboard, #orders, #orders/<row> (one order open), #track, #track/export, #agents, #register, #scan, #scan/documents, #notifications, #admin/users.
 function parseRoute(hash = window.location.hash) {
@@ -33,7 +35,7 @@ function parseRoute(hash = window.location.hash) {
   return { view, sub: view === "track" && CATEGORIES.some((c) => c.id === sub) ? sub : "" };
 }
 
-function Sidebar({ route, onNavigate, collapsed: collapsedSetting, onToggle, mobileOpen, onCloseMobile, isAdmin, ordersWaiting }) {
+function Sidebar({ route, onNavigate, collapsed: collapsedSetting, onToggle, mobileOpen, onCloseMobile, isAdmin, customs, ordersWaiting }) {
   // The mobile menu always opens full width.
   const collapsed = collapsedSetting && !mobileOpen;
   const items = [
@@ -45,13 +47,13 @@ function Sidebar({ route, onNavigate, collapsed: collapsedSetting, onToggle, mob
     { view: "scan", label: "Scan document", icon: FileMagnifyingGlass, children: [{ id: "documents", label: "Scanned documents" }] },
     { view: "notifications", label: "Notification history", icon: BellRinging },
     ...(isAdmin ? [{ view: "admin", label: "Admin", icon: ShieldCheck }] : [])
-  ];
+  ].filter((item) => customs || !CUSTOMS_VIEWS.has(item.view));
   return (
     <>
       {mobileOpen && <div className="scrim" onClick={onCloseMobile} />}
       <aside className={`sidebar ${collapsed ? "is-collapsed" : ""} ${mobileOpen ? "is-open" : ""}`}>
         <div className="brand">
-          <button className="brand-link" onClick={() => onNavigate("track")} title="Track shipment" aria-label="Kenzol: go to Track shipment">
+          <button className="brand-link" onClick={() => onNavigate(customs ? "track" : "orders")} title={customs ? "Track shipment" : "Orders"} aria-label={`Kenzol: go to ${customs ? "Track shipment" : "Orders"}`}>
             {collapsed ? <img src="/kenzol-mark.svg" alt="" className="brand-mark" /> : <img src="/kenzol-logo-tagline.png" alt="" className="brand-logo" />}
           </button>
         </div>
@@ -127,7 +129,11 @@ export default function App() {
 
 function Shell({ user, onUserChange, onSignOut }) {
   const isAdmin = user.role === "admin";
-  const [route, setRoute] = useState(() => parseRoute());
+  const customs = isCustoms(user);
+  const [requestedRoute, setRoute] = useState(() => parseRoute());
+  // Customs pages are not shown to the other teams: their links open Orders instead.
+  const route = customs || !CUSTOMS_VIEWS.has(requestedRoute.view) ? requestedRoute : { view: "orders", sub: "" };
+  const [scanEst, setScanEst] = useState(""); // an order's EST, carried to the scan page by "Upload export declaration"
   const [collapsed, setCollapsed] = useState(() => readStorage(SIDEBAR_KEY, false));
   const [mobileNav, setMobileNav] = useState(false);
   const [health, setHealth] = useState(null);
@@ -168,12 +174,13 @@ function Shell({ user, onUserChange, onSignOut }) {
   }, []);
 
   const loadShipments = useCallback(async () => {
+    if (!customs) return;
     try {
       setShipments({ data: await apiRequest("/api/shipments"), error: "" });
     } catch (err) {
       setShipments((prev) => ({ ...prev, error: err.message }));
     }
-  }, []);
+  }, [customs]);
 
   // Notifications are a reminder only; a failed check is retried on the next interval.
   const loadNotifications = useCallback(async () => {
@@ -365,6 +372,7 @@ function Shell({ user, onUserChange, onSignOut }) {
         mobileOpen={mobileNav}
         onCloseMobile={() => setMobileNav(false)}
         isAdmin={isAdmin}
+        customs={customs}
         ordersWaiting={waitingForMe(orders.data).length}
       />
 
@@ -390,7 +398,18 @@ function Shell({ user, onUserChange, onSignOut }) {
             <p className="form-error">Could not load the register: {shipments.error}</p>
           )}
           {route.view === "dashboard" && <Dashboard data={shipments.data} onOpen={openRow} />}
-          {route.view === "orders" && <OrdersView data={orders.data} error={orders.error} user={user} onReload={reloadAll} onOpenRow={openRow} openOrderRow={route.sub ? Number(route.sub) : null} onOpenOrder={openOrder} />}
+          {route.view === "orders" && (
+            <OrdersView
+              data={orders.data}
+              error={orders.error}
+              user={user}
+              onReload={reloadAll}
+              onOpenRow={customs ? openRow : null}
+              openOrderRow={route.sub ? Number(route.sub) : null}
+              onOpenOrder={openOrder}
+              onUploadExport={customs ? (est) => { setScanEst(String(est)); navigate("scan"); } : null}
+            />
+          )}
           {route.view === "track" && (
             <TrackView category={route.sub} onCategory={(sub) => navigate("track", sub)} data={shipments.data} onOpen={openRow} onTrack={trackFromList} track={track} />
           )}
@@ -413,7 +432,7 @@ function Shell({ user, onUserChange, onSignOut }) {
             />
           )}
           {route.view === "scan" && (
-            <ScanView sub={route.sub} onSub={(sub) => navigate("scan", sub)} version={dataVersion} onOpenRow={openRow} onSaved={reloadAll} onOpenRegister={() => navigate("register")} />
+            <ScanView sub={route.sub} onSub={(sub) => navigate("scan", sub)} version={dataVersion} onOpenRow={openRow} onSaved={reloadAll} onOpenRegister={() => navigate("register")} presetEst={scanEst} onPresetUsed={() => setScanEst("")} />
           )}
           {route.view === "notifications" && <NotificationHistory version={dataVersion} onChanged={reloadAll} onOpenRow={openRow} onOpenOrder={openOrder} />}
           {route.view === "admin" && isAdmin && <AdminView tab={route.sub} onTab={(tab) => navigate("admin", tab)} currentUser={user} onChanged={reloadAll} />}

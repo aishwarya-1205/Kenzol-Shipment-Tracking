@@ -54,20 +54,24 @@ Check what is set with `npx wrangler secret list`. In `.env`, each name should a
 
 Everyone signs in. Each person is either an admin or a member of one or more teams, ticked on **Admin → Users**:
 
-| Team | Enters on an order |
+| Team | Does |
 |---|---|
+| Customs | The shipment side, the software's original pages: dashboard, tracking, register, scanned declarations, Shipping agents, cheque refunds and arrival reminders. Uploads each order's export declarations from its EST number |
 | Sales | Raises the EST number (starts the order) |
-| Purchase | Raises the PO with the PM expected date, then clicks **Product received** (today is saved as the PM received date) |
+| Purchase | Raises the PO with the PM expected date, then enters the PM received date |
 | Production | Expected, then actual production date |
-| Dispatch | PL number |
+| Dispatch | Expected, then actual loading date, then the PL number |
+| Accounts | Invoice number, then payment **Received** or **Pending** (the `INVOICE PAYMENT` column; `PAYMENT STATUS` stays the shipping line's payment) |
 
-Accounts no longer has an order step, but only Accounts can change an invoice number (and only Purchase a PM ordered date) anywhere in the register.
+Only Customs (and admins) can open the shipment pages and their APIs (`requireCustoms` in [worker/index.ts](worker/index.ts)); the other teams see **Orders** and the notification history. Everyone sees the **Order status** tab, one line per order with every team's dates and numbers from the EST to the payment.
 
-Each hand-off notifies the next team in the bell's **Orders** tab (Purchase when the EST is raised, Production once the PM is received, Dispatch once production is done), and Production is also told the PM expected date as soon as the PO is raised. A notification clears when its step is entered; order notifications go only to members of that team, not to admins outside it ([worker/index.ts](worker/index.ts), `orderNotifications`).
+An order goes through these steps strictly in that order: the **Orders** page shows each person the orders waiting for their team, and the server refuses a step whose earlier steps are not done, or a step entered by another team ([worker/index.ts](worker/index.ts), `ORDER_STEPS`). Payment **Pending** keeps the order waiting for Accounts until it is **Received**. The values are columns of the order's register row. Only orders raised on the Orders page follow the steps; older rows with an EST number do not. Only Sales can set or change an EST number, except that Customs saves it on an export declaration for an existing order. Only Purchase can change a PM ordered date.
 
-An order goes through these steps strictly in that order: the **Orders** page shows each person the orders waiting for their team, and the server refuses a step whose earlier steps are not done, or a step entered by another team ([worker/index.ts](worker/index.ts), `ORDER_STEPS`). The values are columns of the order's register row, so a declaration scanned later joins the same row when its EST number is typed on the scan page. Only orders raised on the Orders page follow the steps; older rows with an EST number do not. Only Sales can set or change an EST number anywhere.
+**Several exports per EST.** Once loading is done, Customs is notified to upload the export declarations. **Upload export declaration** on the order opens the scan page with the EST filled in. The first declaration is saved on the order's row; each further one becomes a new register row with the same EST, and the order lists them all under **Export declarations**.
 
-Everyone can also add and edit entries, update statuses, sync BLs and scan documents. Admins can do every team's steps, delete and restore rows, manage users and the Agent Master list, and read the activity log.
+Each hand-off notifies the next team in the bell's **Orders** tab (Purchase when the EST is raised, Production once the PM is received, Dispatch once production is done, Customs once loading is done, Accounts once the PL number is in), and Production is also told the PM expected date as soon as the PO is raised. A notification clears when its step is entered; order notifications go only to members of that team, not to admins outside it. Arrival and refund reminders go to Customs ([worker/index.ts](worker/index.ts), `orderNotifications`, `forUser`).
+
+Admins can do everything: every team's steps, delete and restore rows, manage users (including renaming the name shown, `POST /api/users/update {id, displayName}`) and the Agent Master list, and read the activity log. A person can be in several teams.
 
 The first admin comes from a secret:
 
