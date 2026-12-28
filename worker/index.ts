@@ -925,26 +925,34 @@ function orderNotifications(orders: any[], today: string) {
   const items: any[] = [];
   const dateOf = (value: any) => (value === null || value === undefined ? null : toIsoDate(cleanText(value)));
   for (const o of orders) {
+    if (o.held) continue;
     const base = { kind: "order", row: o.row, est: cleanText(o.values["EST NUMBER"]), consignee: o.consignee, agent: o.agent };
     const expected = dateOf(o.values["PM EXPECTED DATE"]);
     const received = dateOf(o.values["PM RECEIVED DATE"]);
     if (expected && !received) {
       items.push({ ...base, id: `order:${o.row}:pm-expected:${expected}`, team: "production", event: "pm-expected", date: expected, days: daysBetween(today, expected) });
     }
-    const loaded = dateOf(o.values["LOADING ACTUAL DATE"]);
-    if (loaded && !o.exports.length) {
-      items.push({ ...base, id: `order:${o.row}:export-docs`, team: "customs", event: "export-docs", date: loaded, days: daysBetween(today, loaded) });
+    const several = o.dispatches.length > 1;
+    for (const w of o.waiting) {
+      const d = o.dispatches.find((x: any) => x.row === w.row);
+      // Ids of the first dispatch are the order's row, as before dispatches could repeat.
+      const where = { ...base, dispatch: w.n && several ? w.n : null, dispatchRow: w.row };
+      if (w.step === "export-docs") {
+        const loaded = dateOf(d.values["LOADING ACTUAL DATE"]);
+        items.push({ ...where, id: `order:${w.row}:export-docs`, team: "customs", event: "export-docs", date: loaded, days: loaded ? daysBetween(today, loaded) : null });
+        continue;
+      }
+      const step = ORDER_STEPS.find((s) => s.id === w.step);
+      if (!step || step.id === "est") continue;
+      // The date that matters to the team now: when the PM should arrive or did, production finished, or loading is due.
+      const date =
+        step.id === "pm-received" ? expected
+        : step.id === "production-planned" ? received
+        : step.id === "loading-planned" ? dateOf(o.values["PRODUCTION ACTUAL DATE"])
+        : step.id === "loading-done" ? dateOf(d?.values["LOADING EXPECTED DATE"])
+        : null;
+      items.push({ ...where, id: `order:${w.row}:${step.id}`, team: step.team, event: "waiting", step: step.id, stepLabel: step.label, date, days: date ? daysBetween(today, date) : null });
     }
-    const step = ORDER_STEPS.find((s) => s.id === o.nextStep);
-    if (!step || step.id === "est") continue;
-    // The date that matters to the team now: when the PM should arrive or did, or production finished.
-    const date =
-      step.id === "pm-received" ? expected
-      : step.id === "production-planned" ? received
-      : step.id === "loading-planned" ? dateOf(o.values["PRODUCTION ACTUAL DATE"])
-      : step.id === "loading-done" ? dateOf(o.values["LOADING EXPECTED DATE"])
-      : null;
-    items.push({ ...base, id: `order:${o.row}:${step.id}`, team: step.team, event: "waiting", step: step.id, stepLabel: step.label, date, days: date ? daysBetween(today, date) : null });
   }
   return items;
 }
@@ -1210,7 +1218,7 @@ type ScanMatch = {
 //   4. otherwise a new row.
 // Separately, a nearby row with the same containers and a BL lends its BL, line, ETD and ETA to
 // any of those the target is missing, so the exit is tracked and reminded with its voyage.
-function matchScan(rows: RowRec[], headers: string[], exitNo: string, containers: any, date: any, est: any = ""): ScanMatch {
+function matchScan(rows: RowRec[], headers: string[], exitNo: string, containers: any, date: any, est: any = "", preferRow: any = null): ScanMatch {
   const hm = headerMapOf(headers);
   const get = (data: any, column: string) => data[hm.get(column.toLowerCase()) ?? column];
   const parsed = rows.map((r) => ({ rownum: r.rownum, data: JSON.parse(r.data) }));
@@ -1223,7 +1231,9 @@ function matchScan(rows: RowRec[], headers: string[], exitNo: string, containers
   if (byExit) target = { ...byExit, how: "exit" };
   const wantedEst = estKey(est);
   const withEst = wantedEst ? parsed.filter((r) => estKey(get(r.data, "EST NUMBER")) === wantedEst) : [];
-  const byEst = !target ? withEst.find((r) => isBlankCell(get(r.data, "Exit No"))) : undefined;
+  // Of an order's dispatches still without a declaration, the one the upload was opened from.
+  const openEst = withEst.filter((r) => isBlankCell(get(r.data, "Exit No")));
+  const byEst = !target ? openEst.find((r) => r.rownum === preferRow) ?? openEst[0] : undefined;
   if (byEst) target = { ...byEst, how: "est" };
   const sameEst = withEst
     .filter((r) => r.rownum !== target?.rownum && !isBlankCell(get(r.data, "Exit No")))
@@ -1327,7 +1337,7 @@ async function scanDocument(request: Request, env: Env, user: User) {
 async function matchManual(env: Env, body: any) {
   const exitNo = typeof body?.exitNo === "string" ? body.exitNo.trim().slice(0, 80) : "";
   const { headers } = await loadHeaders(env);
-  const { target, linked, sameEst } = matchScan(await loadRows(env), headers, exitNo, body?.containers, body?.date, body?.est);
+  const { target, linked, sameEst } = matchScan(await loadRows(env), headers, exitNo, body?.containers, body?.date, body?.est, body?.dispatchRow);
   return { existing: target, linked, sameEst };
 }
 
@@ -1346,7 +1356,7 @@ async function saveScan(env: Env, user: User, body: any) {
   const blHeader = hm.get("bl number");
   const named = (column: string) => hm.get(column.toLowerCase()) ?? column;
   const rows = await loadRows(env);
-  const { target: existing, linked } = matchScan(rows, headers, exitNo, body?.containers, body?.date, body?.est);
+  const { target: existing, linked } = matchScan(rows, headers, exitNo, body?.containers, body?.date, body?.est, body?.dispatchRow);
   // An EST number that belongs to an order may be put on an export by Customs too: that files the
   // declaration under the order (a further export of the same EST gets a row of its own). Only
   // Sales may type an EST number that is not an order's.
@@ -1371,14 +1381,14 @@ async function saveScan(env: Env, user: User, body: any) {
     const before = { ...existing.data };
     if (existing.how !== "exit") existing.data[named("Exit No")] = exitNo;
     for (const [column, value] of Object.entries(updates)) existing.data[named(column)] = value;
-    checkOrderChange(user, hm, asLinked(before), existing.data, await isOrderRow(env, rownum));
+    checkOrderChange(user, hm, asLinked(before), existing.data, await orderContext(env, rows, rownum));
     stmts.push(saveRowStmt(env, rownum, existing.data, blHeader));
     stmts.push(auditStmt(env, user, "row.update", rownum, `Updated row ${rownum} ${origin}${source}`, diffFields(before, existing.data)));
   } else {
     rownum = await nextRownum(env);
     const data: Record<string, any> = { [named("Exit No")]: exitNo };
     for (const [column, value] of Object.entries(updates)) data[named(column)] = value;
-    checkOrderChange(user, hm, asLinked({}), data, false);
+    checkOrderChange(user, hm, asLinked({}), data, NOT_ORDER);
     if ("EST NUMBER" in updates && !orderEst) rejectTakenEst(rows, hm, updates["EST NUMBER"]);
     stmts.push(
       env.DB.prepare("INSERT INTO rows(rownum, bl_key, data) VALUES (?, ?, ?)").bind(rownum, blHeader ? blKeyOf(data[blHeader]) : "", JSON.stringify(data)),
@@ -1536,7 +1546,7 @@ async function updateEntry(env: Env, user: User, body: any) {
     if (value === null) delete data[header(column)];
     else data[header(column)] = value;
   }
-  checkOrderChange(user, hm, before, data, await isOrderRow(env, rownum));
+  checkOrderChange(user, hm, before, data, await orderContext(env, rows, rownum));
   if ("EST NUMBER" in values) rejectTakenEst(rows, hm, values["EST NUMBER"], rownum);
   const changes = diffFields(before, data);
   if (!Object.keys(changes).length) return { success: true, row: rownum, fieldsUpdated: [] };
@@ -1607,6 +1617,13 @@ const ORDER_STEPS: { id: string; team: string; label: string; columns: string[];
   { id: "payment", team: "accounts", label: "Payment", columns: ["INVOICE PAYMENT"], doneWhen: "Received" },
 ];
 const ORDER_COLUMNS = ORDER_STEPS.flatMap((s) => s.columns);
+// An order can be dispatched several times. The steps from loading on are a dispatch's: the order's
+// own row is its first dispatch, and each further dispatch is a register row of its own with the
+// same EST (orders.parent names the order's row), with its own loading dates, PL number, export
+// declaration, invoice and payment. The steps before are the order's and are entered on its row.
+const DISPATCH_FROM = ORDER_STEPS.findIndex((s) => s.id === "loading-planned");
+const DISPATCH_STEPS = ORDER_STEPS.slice(DISPATCH_FROM);
+const DISPATCH_COLUMNS = DISPATCH_STEPS.flatMap((s) => s.columns);
 const ORDER_DATE_COLUMNS = ["PM ORDERED DATE", "PM EXPECTED DATE", "PM RECEIVED DATE", "PRODUCTION EXPECTED DATE", "PRODUCTION ACTUAL DATE", "LOADING EXPECTED DATE", "LOADING ACTUAL DATE"];
 
 // Register columns a team owns that are not an order step: only that team may change them, on any row.
@@ -1634,23 +1651,43 @@ const stepsDone = (data: any, hm: Map<string, string>) =>
     })
   );
 
-const isOrderRow = async (env: Env, rownum: number) => Boolean(await env.DB.prepare("SELECT 1 FROM orders WHERE rownum = ?").bind(rownum).first());
+// What the order rules need to know about a register row: whether it is an order's row or one of its
+// further dispatches (and then the order's row, whose steps come first), whether the order is on
+// hold, and how many further dispatches the order has.
+type OrderCtx = { isOrder: boolean; orderRow: number | null; parent: any | null; held: boolean; extra: number };
+const NOT_ORDER: OrderCtx = { isOrder: false, orderRow: null, parent: null, held: false, extra: 0 };
+
+async function orderContext(env: Env, rows: RowRec[], rownum: number): Promise<OrderCtx> {
+  const own: any = await env.DB.prepare("SELECT rownum, parent FROM orders WHERE rownum = ?").bind(rownum).first();
+  if (!own) return NOT_ORDER;
+  const orderRow: number = own.parent ?? own.rownum;
+  const main: any = await env.DB.prepare(
+    "SELECT held_at, (SELECT COUNT(*) FROM orders c JOIN rows r ON r.rownum = c.rownum WHERE c.parent = o.rownum) AS extra FROM orders o WHERE o.rownum = ?"
+  ).bind(orderRow).first();
+  const parentRec = own.parent ? rows.find((r) => r.rownum === own.parent) : undefined;
+  return { isOrder: true, orderRow, parent: parentRec ? JSON.parse(parentRec.data) : own.parent ? {} : null, held: Boolean(main?.held_at), extra: Number(main?.extra ?? 0) };
+}
 
 // Checks a change to a register row against the order rules, wherever it comes from (the Orders
 // page, the entry form or a scan): only a step's team may change its columns, on any row; on an
 // order the steps must also go in order.
-function checkOrderChange(user: User, hm: Map<string, string>, before: any, after: any, isOrder: boolean) {
+function checkOrderChange(user: User, hm: Map<string, string>, before: any, after: any, ctx: OrderCtx) {
   for (const owned of TEAM_COLUMNS) {
     if (cleanText(cellOf(before, hm, owned.column)) !== cleanText(cellOf(after, hm, owned.column)) && !inTeam(user, owned.team)) {
       throw new HttpError(403, `Only ${teamLabel(owned.team)} can enter the ${owned.label}.`);
     }
   }
-  const done = stepsDone(after, hm);
+  // On a further dispatch the order's own steps are those of the order's row.
+  const own = stepsDone(after, hm);
+  const done = ctx.parent ? stepsDone(ctx.parent, hm).map((d, i) => (i < DISPATCH_FROM ? d : own[i])) : own;
   ORDER_STEPS.forEach((step, i) => {
     const changed = step.columns.filter((c) => cleanText(cellOf(before, hm, c)) !== cleanText(cellOf(after, hm, c)));
     if (!changed.length) return;
     if (!inTeam(user, step.team)) throw new HttpError(403, `Only ${teamLabel(step.team)} can enter the ${step.label}.`);
-    if (!isOrder) return;
+    if (!ctx.isOrder) return;
+    if (ctx.held) throw new HttpError(409, "This order is on hold. Sales can take it off hold.");
+    if (ctx.parent && i < DISPATCH_FROM) throw new HttpError(409, `The ${step.label} is entered on the order itself (row ${ctx.orderRow}), not on a further dispatch.`);
+    if (step.id === "est" && ctx.extra) throw new HttpError(409, `The EST number cannot change: the order has ${ctx.extra + 1} dispatches under it.`);
     const entered = changed.some((c) => !isBlankCell(cellOf(after, hm, c)));
     const waiting = ORDER_STEPS.slice(0, i).find((_, j) => !done[j]);
     if (entered && waiting) throw new HttpError(409, `The ${step.label} step can be entered once the ${waiting.label} step is done.`);
@@ -1693,14 +1730,15 @@ function rejectTakenEst(rows: RowRec[], hm: Map<string, string>, est: any, ignor
   if (other) throw new HttpError(409, `EST ${cleanText(est)} is already in the register, on row ${other.rownum}.`);
 }
 
-// Every order with its step values, the step it is waiting for, and its exports: each register row
-// with the order's EST number and an Exit No (the order's own row, and one more row per further
-// export declaration Customs files under the same EST).
+// Every order with its step values and its dispatches (the order's own row first, then each
+// further dispatch row), what it is waiting for, and its exports: each register row with the
+// order's EST number and an Exit No (a dispatch's row once Customs files its declaration, and one
+// more row per further declaration under the same EST).
 async function loadOrders(env: Env) {
   const { headers } = await loadHeaders(env);
   const hm = headerMapOf(headers);
   const { results } = await env.DB.prepare(
-    "SELECT o.rownum, o.raised_at, o.raised_by, r.data FROM orders o JOIN rows r ON r.rownum = o.rownum ORDER BY o.raised_at DESC"
+    "SELECT o.rownum, o.parent, o.raised_at, o.raised_by, o.held_at, o.held_by, o.hold_reason, r.data FROM orders o JOIN rows r ON r.rownum = o.rownum ORDER BY o.raised_at DESC"
   ).all();
   const textOf = (data: any, column: string) => (isBlankCell(cellOf(data, hm, column)) ? "" : cleanText(cellOf(data, hm, column)));
   const exportsByEst = new Map<string, any[]>();
@@ -1719,11 +1757,40 @@ async function loadOrders(env: Env) {
     });
     exportsByEst.set(key, list);
   }
-  return (results || []).map((r: any) => {
+  const all = (results || []) as any[];
+  const childrenOf = new Map<number, any[]>();
+  for (const r of all) if (r.parent) childrenOf.set(r.parent, [...(childrenOf.get(r.parent) ?? []), r]);
+  const valuesOf = (data: any, columns: string[]) => Object.fromEntries(columns.map((c) => [c, isBlankCell(cellOf(data, hm, c)) ? null : cellOf(data, hm, c)]));
+
+  return all.filter((r) => !r.parent).map((r: any) => {
     const data = JSON.parse(r.data);
     const done = stepsDone(data, hm);
-    const next = ORDER_STEPS.find((_, i) => !done[i]) ?? null;
     const text = (column: string) => textOf(data, column);
+    const held = r.held_at ? { at: r.held_at, by: r.held_by, reason: r.hold_reason || "" } : null;
+    const orderNext = ORDER_STEPS.slice(0, DISPATCH_FROM).find((_, i) => !done[i]) ?? null;
+    const dispatchRows = [{ rownum: r.rownum, data }, ...(childrenOf.get(r.rownum) ?? []).sort((a, b) => a.rownum - b.rownum).map((c) => ({ rownum: c.rownum, data: JSON.parse(c.data) }))];
+    const dispatches = dispatchRows.map((d, k) => {
+      const ddone = stepsDone(d.data, hm).slice(DISPATCH_FROM);
+      const next = orderNext ? null : DISPATCH_STEPS.find((_, i) => !ddone[i]) ?? null;
+      return {
+        row: d.rownum,
+        n: k + 1,
+        values: valuesOf(d.data, DISPATCH_COLUMNS),
+        done: ddone,
+        exitNo: textOf(d.data, "Exit No"),
+        nextStep: next?.id ?? null,
+        waitingFor: next?.team ?? null,
+      };
+    });
+    // Everyone the order is waiting for now: one team for the order's own steps, or each dispatch's
+    // next team, and Customs for each loaded dispatch with no declaration yet. Nobody while on hold.
+    const waiting = held ? [] : orderNext
+      ? [{ team: orderNext.team, step: orderNext.id, row: r.rownum, n: null }]
+      : dispatches.flatMap((d) => [
+          ...(d.nextStep ? [{ team: d.waitingFor, step: d.nextStep, row: d.row, n: d.n }] : []),
+          ...(d.values["LOADING ACTUAL DATE"] && !d.exitNo ? [{ team: "customs", step: "export-docs", row: d.row, n: d.n }] : []),
+        ]);
+    const first = orderNext ?? DISPATCH_STEPS.find((s) => dispatches.some((d) => d.nextStep === s.id)) ?? null;
     return {
       row: r.rownum,
       raisedAt: r.raised_at,
@@ -1731,10 +1798,14 @@ async function loadOrders(env: Env) {
       consignee: text("CONSIGNEE NAME"),
       agent: text("Agent Name"),
       exitNo: text("Exit No"),
-      values: Object.fromEntries(ORDER_COLUMNS.map((c) => [c, isBlankCell(cellOf(data, hm, c)) ? null : cellOf(data, hm, c)])),
+      values: valuesOf(data, ORDER_COLUMNS),
       done,
-      nextStep: next?.id ?? null,
-      waitingFor: next?.team ?? null,
+      held,
+      dispatches,
+      waiting,
+      // The earliest step still open anywhere on the order; null once every dispatch is paid.
+      nextStep: first?.id ?? null,
+      waitingFor: first?.team ?? null,
       exports: (exportsByEst.get(estKey(cellOf(data, hm, "EST NUMBER"))) ?? []).sort((a, b) => a.row - b.row),
     };
   });
@@ -1795,11 +1866,11 @@ async function updateOrder(env: Env, user: User, body: any) {
     if (!ORDER_COLUMNS.includes(column)) throw new HttpError(422, `'${column}' is not an order step.`);
     values[column] = orderValue(column, raw);
   }
-  if (!(await isOrderRow(env, rownum))) throw new HttpError(404, `Row ${rownum} is not an order.`);
-
   const { headers } = await loadHeaders(env);
   const hm = headerMapOf(headers);
   const rows = await loadRows(env);
+  const ctx = await orderContext(env, rows, rownum);
+  if (!ctx.isOrder) throw new HttpError(404, `Row ${rownum} is not an order.`);
   const target = rows.find((r) => r.rownum === rownum);
   if (!target) throw new HttpError(404, `Row ${rownum} is no longer in the register.`);
   const before = JSON.parse(target.data);
@@ -1827,7 +1898,7 @@ async function updateOrder(env: Env, user: User, body: any) {
     if (value === null) delete after[header(column)];
     else after[header(column)] = value;
   }
-  checkOrderChange(user, hm, before, after, true);
+  checkOrderChange(user, hm, before, after, ctx);
   const changes = diffFields(before, after);
   if (!Object.keys(changes).length) return { success: true, row: rownum, fieldsUpdated: [] };
   const est = cleanText(cellOf(after, hm, "EST NUMBER"));
@@ -1838,6 +1909,72 @@ async function updateOrder(env: Env, user: User, body: any) {
     metaSet(env, "modified_at", new Date().toISOString()),
   ]);
   return { success: true, row: rownum, fieldsUpdated: Object.keys(changes) };
+}
+
+// Sales puts an order on hold (with an optional reason) or takes it off hold. While on hold no team
+// can enter a step on it or add a dispatch, and nobody is notified about it.
+async function holdOrder(env: Env, user: User, body: any) {
+  if (!inTeam(user, "sales")) throw new HttpError(403, "Only Sales can put an order on hold.");
+  const rownum = body?.row;
+  if (!Number.isInteger(rownum) || typeof body?.hold !== "boolean") throw new HttpError(422, "Send the order's 'row' and 'hold' (true or false).");
+  const order: any = await env.DB.prepare("SELECT o.rownum, o.parent, o.held_at, r.data FROM orders o JOIN rows r ON r.rownum = o.rownum WHERE o.rownum = ?").bind(rownum).first();
+  if (!order || order.parent) throw new HttpError(404, `Row ${rownum} is not an order.`);
+  const { headers } = await loadHeaders(env);
+  const est = cleanText(cellOf(JSON.parse(order.data), headerMapOf(headers), "EST NUMBER"));
+  const reason = typeof body.reason === "string" ? body.reason.trim().replace(/\s+/g, " ").slice(0, 200) : "";
+  if (body.hold === Boolean(order.held_at)) return { success: true, row: rownum };
+  const now = new Date().toISOString();
+  await env.DB.batch([
+    body.hold
+      ? env.DB.prepare("UPDATE orders SET held_at = ?, held_by = ?, hold_reason = ? WHERE rownum = ?").bind(now, user.username, reason || null, rownum)
+      : env.DB.prepare("UPDATE orders SET held_at = NULL, held_by = NULL, hold_reason = NULL WHERE rownum = ?").bind(rownum),
+    auditStmt(env, user, body.hold ? "order.hold" : "order.release", rownum, body.hold ? `Put EST ${est} on hold${reason ? `: ${reason}` : ""}` : `Took EST ${est} off hold`),
+    metaSet(env, "modified_at", now),
+  ]);
+  return { success: true, row: rownum };
+}
+
+// Dispatch adds a further dispatch to an order once production is done: a new register row with the
+// order's EST, consignee and agent, and its expected loading date. Each dispatch then gets its own
+// loading date, PL number, export declaration, invoice and payment.
+async function addDispatch(env: Env, user: User, body: any) {
+  if (!inTeam(user, "dispatch")) throw new HttpError(403, "Only Dispatch can add a dispatch.");
+  const rownum = body?.row;
+  if (!Number.isInteger(rownum)) throw new HttpError(422, "Send the order's 'row'.");
+  const loadingExpected = orderValue("LOADING EXPECTED DATE", body?.loadingExpected);
+  if (loadingExpected === null) throw new HttpError(422, "Enter the date this dispatch is expected to load.");
+  const order: any = await env.DB.prepare("SELECT rownum, parent, held_at FROM orders WHERE rownum = ?").bind(rownum).first();
+  if (!order || order.parent) throw new HttpError(404, `Row ${rownum} is not an order.`);
+  if (order.held_at) throw new HttpError(409, "This order is on hold. Sales can take it off hold.");
+
+  const { headers } = await loadHeaders(env);
+  const hm = headerMapOf(headers);
+  const rows = await loadRows(env);
+  const main = rows.find((r) => r.rownum === rownum);
+  if (!main) throw new HttpError(404, `Row ${rownum} is no longer in the register.`);
+  const data = JSON.parse(main.data);
+  if (!stepsDone(data, hm)[DISPATCH_FROM - 1]) throw new HttpError(409, "A dispatch can be added once production is done.");
+  const { results } = await env.DB.prepare("SELECT o.rownum, r.data FROM orders o JOIN rows r ON r.rownum = o.rownum WHERE o.parent = ?").bind(rownum).all();
+  const existing = [data, ...(results || []).map((c: any) => JSON.parse(c.data))];
+  if (existing.some((d) => isBlankCell(cellOf(d, hm, "LOADING EXPECTED DATE")))) {
+    throw new HttpError(409, "Enter the expected loading date of the dispatches already on this order first.");
+  }
+
+  const named = (column: string) => hm.get(column.toLowerCase()) ?? column;
+  const copy: Record<string, any> = { [named("EST NUMBER")]: cellOf(data, hm, "EST NUMBER") };
+  for (const column of ["CONSIGNEE NAME", "Agent Name"]) if (!isBlankCell(cellOf(data, hm, column))) copy[named(column)] = cellOf(data, hm, column);
+  copy[named("LOADING EXPECTED DATE")] = loadingExpected;
+  const est = cleanText(copy[named("EST NUMBER")]);
+  const row = await nextRownum(env);
+  const now = new Date().toISOString();
+  await env.DB.batch([
+    ...newHeaderStmts(env, headers, Object.keys(copy)),
+    env.DB.prepare("INSERT INTO rows(rownum, bl_key, data) VALUES (?, '', ?)").bind(row, JSON.stringify(copy)),
+    env.DB.prepare("INSERT INTO orders(rownum, raised_at, raised_by, parent) VALUES (?, ?, ?, ?)").bind(row, now, user.username, rownum),
+    auditStmt(env, user, "order.dispatch", row, `Added dispatch ${existing.length + 1} to EST ${est} as row ${row}`, diffFields({}, copy)),
+    metaSet(env, "modified_at", now),
+  ]);
+  return { success: true, row, dispatch: existing.length + 1 };
 }
 
 /* ------------------------------------------------------------------ */
@@ -2633,6 +2770,10 @@ async function route(request: Request, env: Env, url: URL): Promise<Response> {
         return json(await createOrder(env, user, await readJson(request)));
       case "/api/orders/update":
         return json(await updateOrder(env, user, await readJson(request)));
+      case "/api/orders/hold":
+        return json(await holdOrder(env, user, await readJson(request)));
+      case "/api/orders/dispatch":
+        return json(await addDispatch(env, user, await readJson(request)));
       case "/api/register/delete":
         requireAdmin(user);
         return json(await deleteRegisterRows(env, user, await readJson(request)));

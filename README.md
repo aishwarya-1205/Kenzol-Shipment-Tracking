@@ -67,7 +67,11 @@ Only Customs (and admins) can open the shipment pages and their APIs (`requireCu
 
 An order goes through these steps strictly in that order: the **Orders** page shows each person the orders waiting for their team, and the server refuses a step whose earlier steps are not done, or a step entered by another team ([worker/index.ts](worker/index.ts), `ORDER_STEPS`). Payment **Pending** keeps the order waiting for Accounts until it is **Received**. The values are columns of the order's register row. Only orders raised on the Orders page follow the steps; older rows with an EST number do not. Only Sales can set or change an EST number, except that Customs saves it on an export declaration for an existing order. Only Purchase can change a PM ordered date.
 
-**Several exports per EST.** Once loading is done, Customs is notified to upload the export declarations. **Upload export declaration** on the order opens the scan page with the EST filled in. The first declaration is saved on the order's row; each further one becomes a new register row with the same EST, and the order lists them all under **Export declarations**.
+**Several dispatches per EST.** An order can be loaded in two or three goes. Once production is done and the first dispatch has its expected loading date, Dispatch clicks **Add another dispatch** and enters the next one's expected loading date. Each dispatch is a register row with the order's EST (the order's own row is the first; `orders.parent` links the others to it) and has its own loading dates, PL number, export declaration, invoice number and payment. The order is complete once every dispatch's payment is **Received**.
+
+**Export declarations.** Once a dispatch's loading is done, Customs is notified to upload its export declaration. **Upload export declaration** on that dispatch opens the scan page with the EST filled in, and the declaration is saved on that dispatch's row. Any further declaration under the same EST becomes a new register row, and the order lists them all under **Export declarations**.
+
+**On hold.** Sales can put an order on hold (with an optional reason) and take it off hold. While it is on hold no team can enter a step or add a dispatch, and nobody is notified about it (`POST /api/orders/hold`).
 
 Each hand-off notifies the next team in the bell's **Orders** tab (Purchase when the EST is raised, Production once the PM is received, Dispatch once production is done, Customs once loading is done, Accounts once the PL number is in), and Production is also told the PM expected date as soon as the PO is raised. A notification clears when its step is entered; order notifications go only to members of that team, not to admins outside it. Arrival and refund reminders go to Customs ([worker/index.ts](worker/index.ts), `orderNotifications`, `forUser`).
 
@@ -101,6 +105,7 @@ If wrangler says the compatibility date is newer than its runtime, add `--compat
 npm run db:schema   # only when schema.sql gained tables; it never drops or changes existing ones
 # a change to an existing table comes as a file in migrations/: run each new one once, before deploying
 #   npx wrangler d1 execute kenzol --remote --file=migrations/2026-12-05-order-teams.sql
+#   npx wrangler d1 execute kenzol --remote --file=migrations/2026-12-28-dispatches-hold.sql
 npm run build       # builds frontend/dist
 npm run deploy      # wrangler deploy
 ```

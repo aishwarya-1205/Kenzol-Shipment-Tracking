@@ -68,7 +68,7 @@ function initialReview(result) {
   return { values, selected };
 }
 
-export function ScanView({ onSaved, onOpenRegister, sub, onSub, version, onOpenRow, presetEst = "", onPresetUsed }) {
+export function ScanView({ onSaved, onOpenRegister, sub, onSub, version, onOpenRow, presetEst = "", presetDispatch = null, onPresetUsed }) {
   const inputRef = useRef(null);
   const [over, setOver] = useState(false);
   const [scanning, setScanning] = useState(false);
@@ -149,7 +149,7 @@ export function ScanView({ onSaved, onOpenRegister, sub, onSub, version, onOpenR
     }
     let live = true;
     const timer = setTimeout(() => {
-      apiRequest("/api/scan/match", { method: "POST", body: JSON.stringify({ exitNo, containers, date, est }) })
+      apiRequest("/api/scan/match", { method: "POST", body: JSON.stringify({ exitNo, containers, date, est, dispatchRow: presetDispatch?.row ?? null }) })
         .then((match) => { if (live) setResult((prev) => (prev ? { ...prev, existing: match.existing, linked: match.linked, sameEst: match.sameEst } : prev)); })
         .catch(() => {});
     }, 400);
@@ -199,6 +199,7 @@ export function ScanView({ onSaved, onOpenRegister, sub, onSub, version, onOpenR
           containers: values["Container No"] ?? "",
           date: values["Date"] ?? "",
           est: values["EST NUMBER"] ?? "",
+          dispatchRow: presetDispatch?.row ?? null,
           expectRow: existing?.rownum ?? null,
           copyFrom: linked && copyVoyage ? linked.rownum : null,
           documentId: result.documentId ?? null,
@@ -241,7 +242,7 @@ export function ScanView({ onSaved, onOpenRegister, sub, onSub, version, onOpenR
 
       {presetEst && !result && (
         <p className="muted">
-          <strong>Export declaration for EST {presetEst}.</strong> Scan or enter it: the EST number is filled in, and saving adds it to that order.{" "}
+          <strong>Export declaration for EST {presetEst}{presetDispatch?.several ? `, dispatch ${presetDispatch.n}` : ""}.</strong> Scan or enter it: the EST number is filled in, and saving adds it to that order.{" "}
           <button className="link-btn" onClick={() => onPresetUsed?.()}>Not for this order</button>
         </p>
       )}
@@ -281,7 +282,7 @@ export function ScanView({ onSaved, onOpenRegister, sub, onSub, version, onOpenR
             {manual ? "Entered by hand. Type the Exit No first: if it is already in the register, that row is shown beside your values." : <>{result.filename}, {result.pages} {result.pages === 1 ? "page" : "pages"}.</>}{" "}
             {!existing && (!manual || exitNo) && "No register row has this Exit No or these containers, so saving adds a new row."}
             {existing?.how === "exit" && `Exit No already in the register at row ${existing.rownum}. Tick a value to replace what is there.`}
-            {existing?.how === "est" && `Row ${existing.rownum} is the order with this EST number, so this document is saved there, with its Exit No. Tick a value to replace what is there.`}
+            {existing?.how === "est" && `Row ${existing.rownum} is the ${presetDispatch?.several ? `order's dispatch ${presetDispatch.n}` : "order"} with this EST number and no export declaration yet, so this document is saved there, with its Exit No. Tick a value to replace what is there.`}
             {existing?.how === "container" && `Row ${existing.rownum} has the same containers and no Exit No yet, so this document is saved there, with its Exit No. Tick a value to replace what is there.`}
           </p>
           {!existing && result.sameEst?.length > 0 && (

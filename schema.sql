@@ -100,7 +100,11 @@ CREATE INDEX IF NOT EXISTS documents_scanned_at ON documents(scanned_at);
 -- Register rows raised as orders on the Orders page (EST number first). Only these follow the
 -- order steps; older rows that happen to have an EST number do not.
 CREATE TABLE IF NOT EXISTS orders (
-  rownum    INTEGER PRIMARY KEY,
-  raised_at TEXT NOT NULL,
-  raised_by TEXT NOT NULL
+  rownum      INTEGER PRIMARY KEY,
+  raised_at   TEXT NOT NULL,
+  raised_by   TEXT NOT NULL,
+  parent      INTEGER,               -- a further dispatch of an order: the order's row
+  held_at     TEXT,                  -- set while Sales has the order on hold
+  held_by     TEXT,
+  hold_reason TEXT
 );

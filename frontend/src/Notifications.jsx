@@ -17,6 +17,12 @@ const TEAM_NAMES = { customs: "Customs", sales: "Sales", purchase: "Purchase", p
 //  - export-docs: loading is done, so Customs uploads the export declaration under the EST;
 //  - waiting: the order has reached the team's step.
 export function orderMessage(item) {
+  const message = stepMessage(item);
+  // On an order dispatched more than once, say which dispatch.
+  return item.dispatch ? `Dispatch ${item.dispatch}: ${message.charAt(0).toLowerCase()}${message.slice(1)}` : message;
+}
+
+function stepMessage(item) {
   const on = (date) => formatDate(date, { short: true });
   if (item.event === "pm-expected") return `PO raised: PM expected at the plant ${on(item.date)}${item.days !== null && item.days !== undefined ? `, ${relativeDays(item.days)}` : ""}`;
   if (item.event === "export-docs") return `Loading done${item.date ? ` ${on(item.date)}` : ""}: upload the export declaration`;

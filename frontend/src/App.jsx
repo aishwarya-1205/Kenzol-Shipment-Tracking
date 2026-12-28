@@ -133,7 +133,8 @@ function Shell({ user, onUserChange, onSignOut }) {
   const [requestedRoute, setRoute] = useState(() => parseRoute());
   // Customs pages are not shown to the other teams: their links open Orders instead.
   const route = customs || !CUSTOMS_VIEWS.has(requestedRoute.view) ? requestedRoute : { view: "orders", sub: "" };
-  const [scanEst, setScanEst] = useState(""); // an order's EST, carried to the scan page by "Upload export declaration"
+  // An order's EST and dispatch, carried to the scan page by "Upload export declaration".
+  const [scanEst, setScanEst] = useState(null);
   const [collapsed, setCollapsed] = useState(() => readStorage(SIDEBAR_KEY, false));
   const [mobileNav, setMobileNav] = useState(false);
   const [health, setHealth] = useState(null);
@@ -407,7 +408,7 @@ function Shell({ user, onUserChange, onSignOut }) {
               onOpenRow={customs ? openRow : null}
               openOrderRow={route.sub ? Number(route.sub) : null}
               onOpenOrder={openOrder}
-              onUploadExport={customs ? (est) => { setScanEst(String(est)); navigate("scan"); } : null}
+              onUploadExport={customs ? (est, dispatch) => { setScanEst({ est: String(est), dispatch }); navigate("scan"); } : null}
             />
           )}
           {route.view === "track" && (
@@ -432,7 +433,7 @@ function Shell({ user, onUserChange, onSignOut }) {
             />
           )}
           {route.view === "scan" && (
-            <ScanView sub={route.sub} onSub={(sub) => navigate("scan", sub)} version={dataVersion} onOpenRow={openRow} onSaved={reloadAll} onOpenRegister={() => navigate("register")} presetEst={scanEst} onPresetUsed={() => setScanEst("")} />
+            <ScanView sub={route.sub} onSub={(sub) => navigate("scan", sub)} version={dataVersion} onOpenRow={openRow} onSaved={reloadAll} onOpenRegister={() => navigate("register")} presetEst={scanEst?.est ?? ""} presetDispatch={scanEst?.dispatch ?? null} onPresetUsed={() => setScanEst(null)} />
           )}
           {route.view === "notifications" && <NotificationHistory version={dataVersion} onChanged={reloadAll} onOpenRow={openRow} onOpenOrder={openOrder} />}
           {route.view === "admin" && isAdmin && <AdminView tab={route.sub} onTab={(tab) => navigate("admin", tab)} currentUser={user} onChanged={reloadAll} />}

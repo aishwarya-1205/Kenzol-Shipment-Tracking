@@ -286,7 +286,12 @@ const ACTION_LABELS = {
   "agent.create": "Agent added",
   "agent.update": "Agent changed",
   "agent.merge": "Agents merged",
-  "agent.delete": "Agent deleted"
+  "agent.delete": "Agent deleted",
+  "order.create": "Order raised",
+  "order.update": "Order step",
+  "order.dispatch": "Dispatch added",
+  "order.hold": "Order on hold",
+  "order.release": "Order off hold"
 };
 const AUDIT_PAGE = 100;
 const show = (value) => (value === null || value === undefined || value === "" ? "blank" : String(value));

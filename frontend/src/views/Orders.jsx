@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Check, FileArrowUp, Lock, Plus, X } from "@phosphor-icons/react";
+import { Check, FileArrowUp, Lock, Pause, Play, Plus, X } from "@phosphor-icons/react";
 import { Notice, SearchField, Spinner } from "../components.jsx";
 import { apiRequest, formatDate, inTeam, timeAgo } from "../lib.js";
 import { ShipLoader } from "../Animations.jsx";
@@ -50,15 +50,40 @@ const asInput = (column, value) => {
 };
 const show = (column, value) => (value === null || value === undefined || value === "" ? "" : FIELDS[column]?.date ? formatDate(value) : String(value));
 
-// The orders waiting for this person: those whose next step belongs to one of their teams, and for
-// Customs those loaded with no export declaration filed yet.
-export const waitingForMe = (data) => (data?.orders || []).filter((o) =>
-  (o.waitingFor && data.myTeams.includes(o.waitingFor)) ||
-  (data.myTeams.includes("customs") && o.values["LOADING ACTUAL DATE"] && !o.exports.length));
+// The orders waiting for this person: those with a step (on the order or one of its dispatches)
+// that belongs to one of their teams, and for Customs those with a loaded dispatch that has no
+// export declaration yet. An order on hold waits for nobody.
+export const waitingForMe = (data) => (data?.orders || []).filter((o) => o.waiting.some((w) => data.myTeams.includes(w.team)));
+
+const dispatchFromOf = (data) => data.steps.findIndex((s) => s.id === "loading-planned");
+const dispatchName = (order, d) => (order.dispatches.length > 1 ? `Dispatch ${d.n}` : "Dispatch");
+
+// What an order is waiting for, as badges: on hold, completed, or each team it waits for now.
+function WaitingBadges({ order, data, max = 3 }) {
+  const teamLabel = (id) => data.teams.find((t) => t.id === id)?.label ?? id;
+  const stepLabel = (id) => (id === "export-docs" ? "Export declaration" : data.steps.find((s) => s.id === id)?.label ?? id);
+  if (order.held) return <span className="badge badge-hold" title={order.held.reason || undefined}>On hold</span>;
+  if (!order.waiting.length) return order.nextStep ? null : <span className="badge badge-ok">Completed</span>;
+  const shown = order.waiting.slice(0, max);
+  return (
+    <span className="order-waiting">
+      {shown.map((w) => {
+        const forMe = data.myTeams.includes(w.team);
+        return (
+          <span key={`${w.row}:${w.step}`} className={`badge ${forMe ? "badge-accent" : "badge-wait"}`}>
+            {w.n && order.dispatches.length > 1 ? `D${w.n} · ` : ""}{stepLabel(w.step)} · {teamLabel(w.team)}
+          </span>
+        );
+      })}
+      {order.waiting.length > max && <span className="muted">+{order.waiting.length - max}</span>}
+    </span>
+  );
+}
 
 // openOrderRow is the order open from the link (#orders/<row>); onOpenOrder(row | null) opens or closes one.
 // onOpenRow is null for those who cannot open the register (everyone but Customs and admins);
-// onUploadExport(est), for Customs, opens the scan page with the order's EST filled in.
+// onUploadExport(est, dispatch), for Customs, opens the scan page with the order's EST filled in
+// and the declaration aimed at that dispatch.
 export function OrdersView({ data, error, user, onReload, onOpenRow, openOrderRow, onOpenOrder, onUploadExport }) {
   const mine = useMemo(() => waitingForMe(data), [data]);
   const [tab, setTab] = useState(() => (user.role === "admin" ? "open" : "mine"));
@@ -69,7 +94,6 @@ export function OrdersView({ data, error, user, onReload, onOpenRow, openOrderRo
   const [notice, setNotice] = useState(null);
 
   const teamLabel = (id) => data?.teams.find((t) => t.id === id)?.label ?? id;
-  const stepOf = (id) => data?.steps.find((s) => s.id === id);
   const counts = useMemo(() => ({
     mine: mine.length,
     open: (data?.orders || []).filter((o) => o.nextStep).length,
@@ -80,8 +104,10 @@ export function OrdersView({ data, error, user, onReload, onOpenRow, openOrderRo
 
   const needle = query.trim().toUpperCase();
   const shown = (tab === "mine" ? mine : (data?.orders || []).filter((o) => tab === "all" || tab === "board" || (tab === "open" ? o.nextStep : !o.nextStep)))
-    .filter((o) => !needle || [o.values["EST NUMBER"], o.values["PL NUMBER"], o.values["INVOICE NUMBER"], o.consignee, o.agent, ...o.exports.map((e) => e.exitNo)]
-      .some((v) => String(v ?? "").toUpperCase().includes(needle)));
+    .filter((o) => !needle || [
+      o.values["EST NUMBER"], o.consignee, o.agent, ...o.exports.map((e) => e.exitNo),
+      ...o.dispatches.flatMap((d) => [d.values["PL NUMBER"], d.values["INVOICE NUMBER"]])
+    ].some((v) => String(v ?? "").toUpperCase().includes(needle)));
   const order = openRow !== null ? data?.orders.find((o) => o.row === openRow) : null;
 
   return (
@@ -89,7 +115,7 @@ export function OrdersView({ data, error, user, onReload, onOpenRow, openOrderRo
       <header className="view-head">
         <div>
           <h1>Orders</h1>
-          <p className="muted">Each order goes from Sales to Purchase, Production, Dispatch and Accounts. When it reaches your team you are notified: open it and enter your part. Customs files the export declarations under the EST.</p>
+          <p className="muted">Each order goes from Sales to Purchase, Production, Dispatch and Accounts. When it reaches your team you are notified: open it and enter your part. An order can be dispatched several times, each with its own PL number, export declaration and invoice.</p>
         </div>
         {inTeam(user, "sales") && (
           <button className="btn btn-primary" onClick={() => setRaising(true)}><Plus size={15} /> Raise EST number</button>
@@ -121,29 +147,30 @@ export function OrdersView({ data, error, user, onReload, onOpenRow, openOrderRo
                   <th>EST no.</th>
                   <th>Consignee</th>
                   <th>Progress</th>
-                  <th>Next step</th>
+                  <th>Waiting for</th>
                   <th>Raised</th>
                   <th aria-label="Actions" />
                 </tr>
               </thead>
               <tbody>
                 {shown.map((o) => {
-                  const next = stepOf(o.nextStep);
-                  const forMe = next && data.myTeams.includes(next.team);
+                  const forMe = o.waiting.some((w) => data.myTeams.includes(w.team));
+                  const from = dispatchFromOf(data);
                   return (
                     <tr key={o.row} className={forMe ? "is-unread" : ""}>
-                      <td className="mono">{o.values["EST NUMBER"]}</td>
+                      <td className="mono">{o.values["EST NUMBER"]}{o.dispatches.length > 1 && <span className="muted"> · {o.dispatches.length} dispatches</span>}</td>
                       <td className="clamp">{[o.consignee, o.agent].filter(Boolean).join(" · ") || <span className="muted">Not set</span>}</td>
                       <td>
-                        <span className="order-progress" aria-label={`${o.done.filter(Boolean).length} of ${o.done.length} steps done`}>
-                          {o.done.map((d, i) => <span key={data.steps[i].id} className={d ? "is-done" : ""} title={`${data.steps[i].label}: ${d ? "done" : "not yet"}`} />)}
+                        <span className="order-progress">
+                          {o.done.slice(0, from).map((d, i) => <span key={data.steps[i].id} className={d ? "is-done" : ""} title={`${data.steps[i].label}: ${d ? "done" : "not yet"}`} />)}
+                          {o.dispatches.map((d) => (
+                            <span key={d.row} className="order-progress-group">
+                              {d.done.map((x, j) => <span key={j} className={x ? "is-done" : ""} title={`${dispatchName(o, d)}, ${data.steps[from + j].label}: ${x ? "done" : "not yet"}`} />)}
+                            </span>
+                          ))}
                         </span>
                       </td>
-                      <td>
-                        {next
-                          ? <span className={`badge ${forMe ? "badge-accent" : "badge-wait"}`}>{next.label} · {teamLabel(next.team)}</span>
-                          : <span className="badge badge-ok">Completed</span>}
-                      </td>
+                      <td><WaitingBadges order={o} data={data} max={2} /></td>
                       <td className="nowrap muted">{timeAgo(o.raisedAt)} by {o.raisedBy}</td>
                       <td className="cell-action">
                         <button className={`btn btn-sm ${forMe ? "btn-primary" : ""}`} onClick={() => setOpenRow(o.row)}>{forMe ? "Fill in" : "Open"}</button>
@@ -179,11 +206,14 @@ export function OrdersView({ data, error, user, onReload, onOpenRow, openOrderRo
   );
 }
 
-// Every order on one line, with every date and number the teams have entered, so Sales (and anyone)
-// can see where each order stands from the EST number to the payment.
+// Every dispatch of every order on one line, with every date and number the teams have entered, so
+// Sales (and anyone) can see where each order stands from the EST number to the payment.
 function StatusBoard({ orders, data, onOpen }) {
-  const stepOf = (id) => data.steps.find((s) => s.id === id);
-  const teamLabel = (id) => data.teams.find((t) => t.id === id)?.label ?? id;
+  const lines = orders.flatMap((o) => {
+    const own = new Set(o.dispatches.map((d) => d.row));
+    const extra = o.exports.filter((e) => !own.has(e.row)).map((e) => e.exitNo);
+    return o.dispatches.map((d, k) => ({ o, d, exits: [d.exitNo, ...(k === 0 ? extra : [])].filter(Boolean) }));
+  });
   return (
     <div className="table-wrap">
       <div className="table-scroll">
@@ -198,25 +228,33 @@ function StatusBoard({ orders, data, onOpen }) {
             </tr>
           </thead>
           <tbody>
-            {orders.map((o) => {
-              const next = stepOf(o.nextStep);
+            {lines.map(({ o, d, exits }) => {
+              const several = o.dispatches.length > 1;
+              const mine = { ...o, waiting: o.waiting.filter((w) => w.row === d.row || (d.n === 1 && !w.n)) };
               return (
-                <tr key={o.row} className="is-clickable" onClick={() => onOpen(o.row)}>
-                  <td className="mono"><button className="link-btn" onClick={(event) => { event.stopPropagation(); onOpen(o.row); }}>{o.values["EST NUMBER"]}</button></td>
+                <tr key={d.row} className={`is-clickable ${d.n > 1 ? "is-continued" : ""}`} onClick={() => onOpen(o.row)}>
+                  <td className="mono">
+                    <button className="link-btn" onClick={(event) => { event.stopPropagation(); onOpen(o.row); }}>{o.values["EST NUMBER"]}</button>
+                    {several && <span className="muted"> · D{d.n}</span>}
+                  </td>
                   <td className="clamp">{o.consignee || <span className="muted">Not set</span>}</td>
                   {BOARD.map(([column]) => {
-                    const value = show(column, o.values[column]);
+                    const value = show(column, column in d.values ? d.values[column] : o.values[column]);
                     const pending = column === "INVOICE PAYMENT" && value === "Pending";
                     return <td key={column} className={`nowrap ${FIELDS[column]?.date ? "" : "mono"} ${pending ? "text-accent" : ""}`}>{value || <span className="muted">–</span>}</td>;
                   })}
-                  <td className="nowrap">{o.exports.length ? o.exports.map((e) => e.exitNo).join(", ") : <span className="muted">None yet</span>}</td>
-                  <td className="nowrap">{next ? <span className="badge badge-wait">{next.label} · {teamLabel(next.team)}</span> : <span className="badge badge-ok">Completed</span>}</td>
+                  <td className="nowrap">{exits.length ? exits.join(", ") : <span className="muted">None yet</span>}</td>
+                  <td className="nowrap">
+                    {o.held ? <span className="badge badge-hold">On hold</span>
+                      : mine.waiting.length ? <WaitingBadges order={mine} data={data} />
+                      : <span className="badge badge-ok">{d.nextStep === null && !o.done.slice(0, dispatchFromOf(data)).includes(false) ? "Completed" : "–"}</span>}
+                  </td>
                 </tr>
               );
             })}
           </tbody>
         </table>
-        {!orders.length && <p className="empty">No orders here.</p>}
+        {!lines.length && <p className="empty">No orders here.</p>}
       </div>
     </div>
   );
@@ -233,75 +271,157 @@ function useEscape(onClose, busy) {
 function OrderPanel({ order, data, user, onClose, onSaved, onOpenRow, onUploadExport, teamLabel }) {
   const [saving, setSaving] = useState("");
   const [error, setError] = useState(null);
+  const [adding, setAdding] = useState(false);
+  const [loadingDate, setLoadingDate] = useState("");
   useEscape(onClose, saving);
+
+  const from = dispatchFromOf(data);
+  const orderSteps = data.steps.slice(0, from);
+  const dispatchSteps = data.steps.slice(from);
+  const orderDone = order.done.slice(0, from).every(Boolean);
+  const held = Boolean(order.held);
+  const isSales = inTeam(user, "sales");
+  const mayAdd = inTeam(user, "dispatch") && !held && orderDone && order.dispatches.every((d) => d.values["LOADING EXPECTED DATE"]);
+  const own = new Set(order.dispatches.map((d) => d.row));
+  const extraExports = order.exports.filter((e) => !own.has(e.row));
+
+  async function act(key, url, body) {
+    setSaving(key);
+    setError(null);
+    try {
+      await post(url, body);
+      await onSaved();
+      return true;
+    } catch (err) {
+      setError(err.message);
+      return false;
+    } finally {
+      setSaving("");
+    }
+  }
+
+  function toggleHold() {
+    if (held) {
+      act("hold", "/api/orders/hold", { row: order.row, hold: false });
+      return;
+    }
+    const reason = window.prompt(`Put EST ${order.values["EST NUMBER"]} on hold? No team can enter a step on it until Sales takes it off hold.\n\nReason (optional):`, "");
+    if (reason !== null) act("hold", "/api/orders/hold", { row: order.row, hold: true, reason });
+  }
+
+  const stepItem = (step, i, current, done, unlocked, row, key) => (
+    <OrderStep
+      key={key}
+      step={step}
+      current={current}
+      orderValues={order.values}
+      done={done[i]}
+      unlocked={unlocked}
+      mayEdit={unlocked && !held && inTeam(user, step.team)}
+      teamLabel={teamLabel}
+      saving={saving === key}
+      disabled={Boolean(saving)}
+      onSave={(values, original) => act(key, "/api/orders/update", { row, values, original })}
+    />
+  );
 
   return (
     <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !saving) onClose(); }}>
       <div className="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="order-title">
         <header className="modal-head">
           <div>
-            <h2 id="order-title">EST {order.values["EST NUMBER"]}</h2>
+            <h2 id="order-title">EST {order.values["EST NUMBER"]} {held && <span className="badge badge-hold">On hold</span>}</h2>
             <p className="muted">
               {[order.consignee, order.agent].filter(Boolean).join(" · ") || "No consignee yet"}
               {onOpenRow && <>{" · "}<button className="link-btn" onClick={() => { onClose(); onOpenRow(order.row); }}>Register row {order.row}</button></>}
             </p>
           </div>
-          <button className="icon-btn" onClick={onClose} aria-label="Close"><X size={16} /></button>
+          <div className="order-head-actions">
+            {isSales && (
+              <button className="btn btn-sm" disabled={Boolean(saving)} onClick={toggleHold}>
+                {saving === "hold" ? <Spinner /> : held ? <Play size={14} /> : <Pause size={14} />} {held ? "Take off hold" : "Put on hold"}
+              </button>
+            )}
+            <button className="icon-btn" onClick={onClose} aria-label="Close"><X size={16} /></button>
+          </div>
         </header>
         <div className="modal-body">
+          {held && (
+            <p className="order-hold" role="status">
+              <strong>On hold</strong> since {formatDate(order.held.at)} by {order.held.by}{order.held.reason ? `: ${order.held.reason}` : "."}{" "}
+              No team can enter a step until Sales takes it off hold.
+            </p>
+          )}
           {error && <p className="form-error" role="alert">{error}</p>}
           <ol className="order-steps">
-            {data.steps.map((step, i) => {
-              const unlocked = order.done.slice(0, i).every(Boolean);
-              const mayEdit = unlocked && inTeam(user, step.team);
-              return (
-                <OrderStep
-                  key={step.id}
-                  step={step}
-                  order={order}
-                  done={order.done[i]}
-                  unlocked={unlocked}
-                  mayEdit={mayEdit}
-                  teamLabel={teamLabel}
-                  saving={saving === step.id}
-                  disabled={Boolean(saving)}
-                  onSave={async (values, original) => {
-                    setSaving(step.id);
-                    setError(null);
-                    try {
-                      await post("/api/orders/update", { row: order.row, values, original });
-                      await onSaved();
-                    } catch (err) {
-                      setError(err.message);
-                    } finally {
-                      setSaving("");
-                    }
-                  }}
-                />
-              );
-            })}
+            {orderSteps.map((step, i) => stepItem(step, i, order.values, order.done, order.done.slice(0, i).every(Boolean), order.row, step.id))}
           </ol>
+
+          {order.dispatches.map((d) => (
+            <section key={d.row} className="order-dispatch">
+              <div className="order-exports-head">
+                <strong>{dispatchName(order, d)}</strong>
+                <span className="muted">
+                  {d.exitNo ? <>Export declaration: <span className="mono">Exit {d.exitNo}</span></> : d.values["LOADING ACTUAL DATE"] ? "Export declaration not uploaded yet" : ""}
+                  {onOpenRow && d.n > 1 && <>{" · "}<button className="link-btn" onClick={() => { onClose(); onOpenRow(d.row); }}>Register row {d.row}</button></>}
+                </span>
+                {onUploadExport && !held && d.values["LOADING ACTUAL DATE"] && !d.exitNo && (
+                  <button className="btn btn-sm btn-primary" onClick={() => { onClose(); onUploadExport(order.values["EST NUMBER"], { row: d.row, n: d.n, several: order.dispatches.length > 1 }); }}>
+                    <FileArrowUp size={15} /> Upload export declaration
+                  </button>
+                )}
+              </div>
+              <ol className="order-steps">
+                {dispatchSteps.map((step, j) => stepItem(step, j, d.values, d.done, orderDone && d.done.slice(0, j).every(Boolean), d.row, `${d.row}:${step.id}`))}
+              </ol>
+            </section>
+          ))}
+
+          {mayAdd && (
+            adding ? (
+              <form
+                className="order-step-form order-add-dispatch"
+                onSubmit={async (event) => {
+                  event.preventDefault();
+                  if (await act("dispatch", "/api/orders/dispatch", { row: order.row, loadingExpected: loadingDate })) { setAdding(false); setLoadingDate(""); }
+                }}
+              >
+                <label className="form-field"><span>Dispatch {order.dispatches.length + 1}: loading expected on</span>
+                  <input type="date" value={loadingDate} onChange={(event) => setLoadingDate(event.target.value)} required disabled={Boolean(saving)} />
+                </label>
+                <button type="submit" className="btn btn-primary" disabled={Boolean(saving) || !loadingDate}>{saving === "dispatch" && <Spinner />} Add dispatch</button>
+                <button type="button" className="btn" onClick={() => setAdding(false)} disabled={Boolean(saving)}>Cancel</button>
+              </form>
+            ) : (
+              <button className="btn btn-sm order-add-dispatch" onClick={() => setAdding(true)}><Plus size={14} /> Add another dispatch</button>
+            )
+          )}
+
           <section className="order-exports">
             <div className="order-exports-head">
               <strong>Export declarations</strong>
-              {onUploadExport && (
-                <button className="btn btn-sm btn-primary" onClick={() => { onClose(); onUploadExport(order.values["EST NUMBER"]); }}>
-                  <FileArrowUp size={15} /> Upload export declaration
+              {onUploadExport && !held && extraExports.length + order.dispatches.filter((d) => d.exitNo).length > 0 && (
+                <button className="btn btn-sm" onClick={() => { onClose(); onUploadExport(order.values["EST NUMBER"], null); }}>
+                  <FileArrowUp size={15} /> Upload another
                 </button>
               )}
             </div>
             {order.exports.length ? (
               <ul className="order-export-list">
-                {order.exports.map((e) => (
-                  <li key={e.row}>
-                    <span className="mono">Exit {e.exitNo}</span>
-                    <span className="muted">{[e.date && formatDate(e.date), e.destination, e.bl && `BL ${e.bl}`].filter(Boolean).join(" · ")}</span>
-                    {onOpenRow && <button className="link-btn" onClick={() => { onClose(); onOpenRow(e.row); }}>Row {e.row}</button>}
-                  </li>
-                ))}
+                {order.exports.map((e) => {
+                  const d = order.dispatches.find((x) => x.row === e.row);
+                  return (
+                    <li key={e.row}>
+                      <span className="mono">Exit {e.exitNo}</span>
+                      {d && order.dispatches.length > 1 && <span className="badge">Dispatch {d.n}</span>}
+                      <span className="muted">{[e.date && formatDate(e.date), e.destination, e.bl && `BL ${e.bl}`].filter(Boolean).join(" · ")}</span>
+                      {onOpenRow && <button className="link-btn" onClick={() => { onClose(); onOpenRow(e.row); }}>Row {e.row}</button>}
+                    </li>
+                  );
+                })}
               </ul>
             ) : (
-              <p className="muted">None yet. {onUploadExport ? "Upload the export ED copy; an EST can have several exports." : "Customs uploads them under this EST."}</p>
+              <p className="muted">None yet. {onUploadExport ? "Each dispatch gets its own once loading is done." : "Customs uploads one per dispatch once loading is done."}</p>
             )}
           </section>
         </div>
@@ -310,8 +430,9 @@ function OrderPanel({ order, data, user, onClose, onSaved, onOpenRow, onUploadEx
   );
 }
 
-function OrderStep({ step, order, done, unlocked, mayEdit, teamLabel, saving, disabled, onSave }) {
-  const initial = useMemo(() => Object.fromEntries(step.columns.map((c) => [c, asInput(c, order.values[c])])), [step, order]);
+// current: the values of the row this step is on (the order's, or a dispatch's); orderValues: the order's.
+function OrderStep({ step, current, orderValues, done, unlocked, mayEdit, teamLabel, saving, disabled, onSave }) {
+  const initial = useMemo(() => Object.fromEntries(step.columns.map((c) => [c, asInput(c, current[c])])), [step, current]);
   // The PM received date starts at today, so the usual case is one click; another day can be picked.
   const start = useMemo(() => (step.id === "pm-received" && !initial["PM RECEIVED DATE"] ? { ...initial, "PM RECEIVED DATE": todayIso() } : initial), [step, initial]);
   const [values, setValues] = useState(start);
@@ -319,7 +440,7 @@ function OrderStep({ step, order, done, unlocked, mayEdit, teamLabel, saving, di
   const changed = step.columns.filter((c) => (values[c] ?? "").trim() !== initial[c]);
   const status = done ? "Done"
     : !unlocked ? "Not yet"
-    : step.id === "payment" && order.values["INVOICE PAYMENT"] === "Pending" ? (mayEdit ? "Pending: update when received" : "Payment pending")
+    : step.id === "payment" && current["INVOICE PAYMENT"] === "Pending" ? (mayEdit ? "Pending: update when received" : "Payment pending")
     : mayEdit ? "Waiting for you" : `Waiting for ${teamLabel(step.team)}`;
 
   return (
@@ -335,11 +456,11 @@ function OrderStep({ step, order, done, unlocked, mayEdit, teamLabel, saving, di
           className="order-step-form"
           onSubmit={(event) => {
             event.preventDefault();
-            if (changed.length) onSave(Object.fromEntries(changed.map((c) => [c, values[c].trim()])), Object.fromEntries(changed.map((c) => [c, order.values[c] ?? null])));
+            if (changed.length) onSave(Object.fromEntries(changed.map((c) => [c, values[c].trim()])), Object.fromEntries(changed.map((c) => [c, current[c] ?? null])));
           }}
         >
-          {step.id === "pm-received" && !done && order.values["PM EXPECTED DATE"] && (
-            <p className="muted order-step-hint">Expected on {show("PM EXPECTED DATE", order.values["PM EXPECTED DATE"])}. Saving tells Production.</p>
+          {step.id === "pm-received" && !done && orderValues["PM EXPECTED DATE"] && (
+            <p className="muted order-step-hint">Expected on {show("PM EXPECTED DATE", orderValues["PM EXPECTED DATE"])}. Saving tells Production.</p>
           )}
           {step.columns.map((column) => (
             <label key={column} className="form-field">
@@ -370,7 +491,7 @@ function OrderStep({ step, order, done, unlocked, mayEdit, teamLabel, saving, di
           {step.columns.map((column) => (
             <div key={column}>
               <dt>{FIELDS[column]?.label ?? column}</dt>
-              <dd>{show(column, order.values[column]) || <span className="muted">Not entered</span>}</dd>
+              <dd>{show(column, current[column]) || <span className="muted">Not entered</span>}</dd>
             </div>
           ))}
         </dl>
