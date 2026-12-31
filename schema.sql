@@ -111,3 +111,14 @@ CREATE TABLE IF NOT EXISTS orders (
   cancelled_by  TEXT,
   cancel_reason TEXT
 );
+
+-- Further POs of an order (the first PO's dates are in the order's register row).
+CREATE TABLE IF NOT EXISTS order_pos (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  order_row  INTEGER NOT NULL,
+  expected   TEXT NOT NULL,
+  received   TEXT,
+  created_at TEXT NOT NULL,
+  created_by TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS order_pos_order ON order_pos(order_row);

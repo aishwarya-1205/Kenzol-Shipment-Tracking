@@ -18,8 +18,10 @@ const TEAM_NAMES = { customs: "Customs", sales: "Sales", purchase: "Purchase", p
 //  - waiting: the order has reached the team's step.
 export function orderMessage(item) {
   const message = stepMessage(item);
-  // On an order dispatched more than once, say which dispatch.
-  return item.dispatch ? `Dispatch ${item.dispatch}: ${message.charAt(0).toLowerCase()}${message.slice(1)}` : message;
+  if (item.event === "pm-expected" && item.po) return message.replace(/^PO raised/, `PO ${item.po} raised`);
+  // On an order with several POs or dispatches, say which one.
+  const which = item.po ? `PO ${item.po}` : item.dispatch ? `Dispatch ${item.dispatch}` : "";
+  return which ? `${which}: ${message.charAt(0).toLowerCase()}${message.slice(1)}` : message;
 }
 
 function stepMessage(item) {

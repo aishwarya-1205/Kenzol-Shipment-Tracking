@@ -70,3 +70,6 @@
 
 /* Cancelled orders. */
 .badge-cancelled { background: var(--hover); color: var(--muted); text-decoration: line-through; }
+
+/* Further POs of an order. */
+.order-add-po { list-style: none; }

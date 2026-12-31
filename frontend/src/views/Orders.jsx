@@ -251,7 +251,10 @@ function StatusBoard({ orders, data, onOpen }) {
                   </td>
                   <td className="clamp">{o.consignee || <span className="muted">Not set</span>}</td>
                   {BOARD.map(([column]) => {
-                    const value = show(column, column in d.values ? d.values[column] : o.values[column]);
+                    const poKey = column === "PM EXPECTED DATE" ? "expected" : column === "PM RECEIVED DATE" ? "received" : null;
+                    const value = poKey && o.pos.length > 1
+                      ? o.pos.map((p) => (p[poKey] ? formatDate(p[poKey]) : "–")).join(", ")
+                      : show(column, column in d.values ? d.values[column] : o.values[column]);
                     const pending = column === "INVOICE PAYMENT" && value === "Pending";
                     return <td key={column} className={`nowrap ${FIELDS[column]?.date ? "" : "mono"} ${pending ? "text-accent" : ""}`}>{value || <span className="muted">–</span>}</td>;
                   })}
@@ -286,6 +289,8 @@ function OrderPanel({ order, data, user, onClose, onSaved, onOpenRow, onUploadEx
   const [error, setError] = useState(null);
   const [adding, setAdding] = useState(false);
   const [loadingDate, setLoadingDate] = useState("");
+  const [addingPo, setAddingPo] = useState(false);
+  const [poDate, setPoDate] = useState("");
   useEscape(onClose, saving);
 
   const from = dispatchFromOf(data);
@@ -297,6 +302,9 @@ function OrderPanel({ order, data, user, onClose, onSaved, onOpenRow, onUploadEx
   const held = Boolean(order.held) || cancelled;
   const isSales = inTeam(user, "sales");
   const mayAdd = inTeam(user, "dispatch") && !held && orderDone && order.dispatches.every((d) => d.values["LOADING EXPECTED DATE"]);
+  const isPurchase = inTeam(user, "purchase");
+  const extraPos = order.pos.slice(1);
+  const mayAddPo = isPurchase && !held && Boolean(order.values["PM EXPECTED DATE"]) && !order.values["PRODUCTION ACTUAL DATE"];
   const own = new Set(order.dispatches.map((d) => d.row));
   const extraExports = order.exports.filter((e) => !own.has(e.row));
 
@@ -344,7 +352,7 @@ function OrderPanel({ order, data, user, onClose, onSaved, onOpenRow, onUploadEx
   const stepItem = (step, i, current, done, unlocked, row, key) => (
     <OrderStep
       key={key}
-      step={step}
+      step={order.pos.length > 1 && (step.id === "pm-ordered" || step.id === "pm-received") ? { ...step, label: `${step.label} · PO 1` } : step}
       current={current}
       orderValues={order.values}
       done={done[i]}
@@ -405,7 +413,51 @@ function OrderPanel({ order, data, user, onClose, onSaved, onOpenRow, onUploadEx
           )}
           {error && <p className="form-error" role="alert">{error}</p>}
           <ol className="order-steps">
-            {orderSteps.map((step, i) => stepItem(step, i, order.values, order.done, order.done.slice(0, i).every(Boolean), order.row, step.id))}
+            {orderSteps.map((step, i) => {
+              // The first PO's PM received shows its own state; the order's step waits for every PO.
+              const done = step.id === "pm-received" ? order.done.map((d, j) => (j === i ? Boolean(order.values["PM RECEIVED DATE"]) : d)) : order.done;
+              const unlocked = order.done.slice(0, i).every(Boolean);
+              const items = [stepItem(step, i, order.values, done, unlocked, order.row, step.id)];
+              if (step.id === "pm-received") {
+                for (const po of extraPos) {
+                  items.push(
+                    <PoCard
+                      key={`po${po.id}`}
+                      po={po}
+                      mayEdit={isPurchase && !held}
+                      saving={saving === `po${po.id}`}
+                      disabled={Boolean(saving)}
+                      onSave={(values) => act(`po${po.id}`, "/api/orders/po/update", { id: po.id, ...values })}
+                      onRemove={() => { if (window.confirm(`Remove PO ${po.n}?`)) act(`po${po.id}`, "/api/orders/po/remove", { id: po.id }); }}
+                    />
+                  );
+                }
+                if (mayAddPo) {
+                  items.push(
+                    <li key="add-po" className="order-add-po">
+                      {addingPo ? (
+                        <form
+                          className="order-step-form"
+                          onSubmit={async (event) => {
+                            event.preventDefault();
+                            if (await act("po", "/api/orders/po", { row: order.row, expected: poDate })) { setAddingPo(false); setPoDate(""); }
+                          }}
+                        >
+                          <label className="form-field"><span>PO {order.pos.length + 1}: PM expected at the plant on</span>
+                            <input type="date" value={poDate} onChange={(event) => setPoDate(event.target.value)} required disabled={Boolean(saving)} />
+                          </label>
+                          <button type="submit" className="btn btn-primary" disabled={Boolean(saving) || !poDate}>{saving === "po" && <Spinner />} Add PO</button>
+                          <button type="button" className="btn" onClick={() => setAddingPo(false)} disabled={Boolean(saving)}>Cancel</button>
+                        </form>
+                      ) : (
+                        <button className="btn btn-sm" onClick={() => setAddingPo(true)}><Plus size={14} /> Add PO</button>
+                      )}
+                    </li>
+                  );
+                }
+              }
+              return items;
+            })}
           </ol>
 
           {order.dispatches.map((d) => (
@@ -478,6 +530,44 @@ function OrderPanel({ order, data, user, onClose, onSaved, onOpenRow, onUploadEx
         </div>
       </div>
     </div>
+  );
+}
+
+// A further PO on the order: the date its PM is expected, then the date it was received.
+function PoCard({ po, mayEdit, saving, disabled, onSave, onRemove }) {
+  const [expected, setExpected] = useState(po.expected || "");
+  const [received, setReceived] = useState(po.received || "");
+  useEffect(() => { setExpected(po.expected || ""); setReceived(po.received || ""); }, [po.expected, po.received]);
+  const changed = {};
+  if (expected !== (po.expected || "")) changed.expected = expected;
+  if (received !== (po.received || "")) changed.received = received;
+  const done = Boolean(po.received);
+  return (
+    <li className={`order-step ${done ? "is-done" : ""} ${!done && mayEdit ? "is-mine" : ""}`}>
+      <div className="order-step-head">
+        <span className="order-step-mark" aria-hidden="true">{done ? <Check size={12} weight="bold" /> : null}</span>
+        <strong>PO {po.n}</strong>
+        <span className="muted">Purchase</span>
+        <span className={`badge ${done ? "badge-ok" : mayEdit ? "badge-accent" : "badge-wait"}`}>{done ? "PM received" : mayEdit ? "Waiting for you" : "PM expected"}</span>
+      </div>
+      {mayEdit ? (
+        <form className="order-step-form" onSubmit={(event) => { event.preventDefault(); if (Object.keys(changed).length) onSave(changed); }}>
+          <label className="form-field"><span>PM expected at the plant on</span>
+            <input type="date" value={expected} onChange={(event) => setExpected(event.target.value)} required disabled={disabled} />
+          </label>
+          <label className="form-field"><span>PM received on</span>
+            <input type="date" value={received} onChange={(event) => setReceived(event.target.value)} disabled={disabled} />
+          </label>
+          <button type="submit" className="btn btn-primary" disabled={disabled || !Object.keys(changed).length}>{saving && <Spinner />} Save</button>
+          {!done && !received && <button type="button" className="btn" onClick={onRemove} disabled={disabled}>Remove</button>}
+        </form>
+      ) : (
+        <dl className="order-step-values">
+          <div><dt>PM expected at the plant on</dt><dd>{po.expected ? formatDate(po.expected) : <span className="muted">Not entered</span>}</dd></div>
+          <div><dt>PM received on</dt><dd>{po.received ? formatDate(po.received) : <span className="muted">Not yet</span>}</dd></div>
+        </dl>
+      )}
+    </li>
   );
 }
 

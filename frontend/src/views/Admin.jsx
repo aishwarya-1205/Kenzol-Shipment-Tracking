@@ -294,7 +294,8 @@ const ACTION_LABELS = {
   "order.release": "Order off hold",
   "order.cancel": "Order cancelled",
   "order.reopen": "Order reopened",
-  "order.est": "EST changed"
+  "order.est": "EST changed",
+  "order.po": "PO"
 };
 const AUDIT_PAGE = 100;
 const show = (value) => (value === null || value === undefined || value === "" ? "blank" : String(value));

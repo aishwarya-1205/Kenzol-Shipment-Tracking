@@ -67,6 +67,8 @@ Only Customs (and admins) can open the shipment pages and their APIs (`requireCu
 
 An order goes through these steps strictly in that order: the **Orders** page shows each person the orders waiting for their team, and the server refuses a step whose earlier steps are not done, or a step entered by another team ([worker/index.ts](worker/index.ts), `ORDER_STEPS`). Payment **Pending** keeps the order waiting for Accounts until it is **Received**. The values are columns of the order's register row. Only orders raised on the Orders page follow the steps; older rows with an EST number do not. One EST has at most one order, but any number of shipments: several register rows (and their scanned documents) can carry the same EST. Sales sets the EST on an order; Customs may also enter it on a shipment's row. The Documents page finds a document by the EST or cheque number of its row, and typing a cheque number in the Dashboard search shows the ID (Exit No) it belongs to. Only Purchase can change a PM ordered date.
 
+**Several POs per EST.** After the first PO, Purchase can click **Add PO** to raise another, each with its own PM expected date and then PM received date. The first PO's dates are the order row's PM EXPECTED / PM RECEIVED DATE; further POs are in the `order_pos` table (so only the first is in the register and its Excel download). Production is told each PO's expected date, and can plan production once every PO's PM is received. A PO whose PM has not arrived can be removed.
+
 **Several dispatches per EST.** An order can be loaded in two or three goes. Once production is done and the first dispatch has its expected loading date, Dispatch clicks **Add another dispatch** and enters the next one's expected loading date. Each dispatch is a register row with the order's EST (the order's own row is the first; `orders.parent` links the others to it) and has its own loading dates, PL number, export declaration, invoice number and payment. The order is complete once every dispatch's payment is **Received**.
 
 **Export declarations.** Once a dispatch's loading is done, Customs is notified to upload its export declaration. **Upload export declaration** on that dispatch opens the scan page with the EST filled in, and the declaration is saved on that dispatch's row. Any further declaration under the same EST becomes a new register row, and the order lists them all under **Export declarations**.
@@ -109,6 +111,7 @@ npm run db:schema   # only when schema.sql gained tables; it never drops or chan
 #   npx wrangler d1 execute kenzol --remote --file=migrations/2026-12-05-order-teams.sql
 #   npx wrangler d1 execute kenzol --remote --file=migrations/2026-12-28-dispatches-hold.sql
 #   npx wrangler d1 execute kenzol --remote --file=migrations/2026-12-31-order-cancel.sql
+#   npx wrangler d1 execute kenzol --remote --file=migrations/2026-12-31-order-pos.sql
 npm run build       # builds frontend/dist
 npm run deploy      # wrangler deploy
 ```

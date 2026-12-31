@@ -927,16 +927,21 @@ function orderNotifications(orders: any[], today: string) {
   for (const o of orders) {
     if (o.held || o.cancelled) continue;
     const base = { kind: "order", row: o.row, est: cleanText(o.values["EST NUMBER"]), consignee: o.consignee, agent: o.agent };
-    const expected = dateOf(o.values["PM EXPECTED DATE"]);
-    const received = dateOf(o.values["PM RECEIVED DATE"]);
-    if (expected && !received) {
-      items.push({ ...base, id: `order:${o.row}:pm-expected:${expected}`, team: "production", event: "pm-expected", date: expected, days: daysBetween(today, expected) });
+    const several = o.pos.length > 1;
+    for (const p of o.pos) {
+      if (!p.expected || p.received) continue;
+      // The first PO keeps the ids it had before an order could have several.
+      const id = p.id ? `order:${o.row}:po${p.id}:pm-expected:${p.expected}` : `order:${o.row}:pm-expected:${p.expected}`;
+      items.push({ ...base, id, team: "production", event: "pm-expected", po: several ? p.n : null, date: p.expected, days: daysBetween(today, p.expected) });
     }
-    const several = o.dispatches.length > 1;
+    const waitingPo = o.pos.filter((p: any) => p.expected && !p.received).sort((a: any, b: any) => a.expected.localeCompare(b.expected))[0];
+    const expected = waitingPo?.expected ?? dateOf(o.values["PM EXPECTED DATE"]);
+    const received = o.pos.map((p: any) => p.received).filter(Boolean).sort().pop() ?? null;
+    const severalDispatches = o.dispatches.length > 1;
     for (const w of o.waiting) {
       const d = o.dispatches.find((x: any) => x.row === w.row);
       // Ids of the first dispatch are the order's row, as before dispatches could repeat.
-      const where = { ...base, dispatch: w.n && several ? w.n : null, dispatchRow: w.row };
+      const where = { ...base, dispatch: w.n && severalDispatches ? w.n : null, dispatchRow: w.row, po: w.step === "pm-received" && several ? waitingPo?.n ?? null : null };
       if (w.step === "export-docs") {
         const loaded = dateOf(d.values["LOADING ACTUAL DATE"]);
         items.push({ ...where, id: `order:${w.row}:export-docs`, team: "customs", event: "export-docs", date: loaded, days: loaded ? daysBetween(today, loaded) : null });
@@ -951,7 +956,9 @@ function orderNotifications(orders: any[], today: string) {
         : step.id === "loading-planned" ? dateOf(o.values["PRODUCTION ACTUAL DATE"])
         : step.id === "loading-done" ? dateOf(d?.values["LOADING EXPECTED DATE"])
         : null;
-      items.push({ ...where, id: `order:${w.row}:${step.id}`, team: step.team, event: "waiting", step: step.id, stepLabel: step.label, date, days: date ? daysBetween(today, date) : null });
+      // A further PO still to arrive has its own id, so a notification dismissed for the first comes back.
+      const id = step.id === "pm-received" && waitingPo?.id ? `order:${w.row}:pm-received:po${waitingPo.id}` : `order:${w.row}:${step.id}`;
+      items.push({ ...where, id, team: step.team, event: "waiting", step: step.id, stepLabel: step.label, date, days: date ? daysBetween(today, date) : null });
     }
   }
   return items;
@@ -1652,18 +1659,21 @@ const stepsDone = (data: any, hm: Map<string, string>) =>
 // What the order rules need to know about a register row: whether it is an order's row or one of its
 // further dispatches (and then the order's row, whose steps come first), whether the order is on
 // hold, and how many further dispatches the order has.
-type OrderCtx = { isOrder: boolean; orderRow: number | null; parent: any | null; held: boolean; cancelled: boolean; extra: number };
-const NOT_ORDER: OrderCtx = { isOrder: false, orderRow: null, parent: null, held: false, cancelled: false, extra: 0 };
+type OrderCtx = { isOrder: boolean; orderRow: number | null; parent: any | null; held: boolean; cancelled: boolean; extra: number; posPending: number };
+const NOT_ORDER: OrderCtx = { isOrder: false, orderRow: null, parent: null, held: false, cancelled: false, extra: 0, posPending: 0 };
+// The PM is received once the first PO's (on the order's row) and every further PO's has arrived.
+const PM_RECEIVED_STEP = ORDER_STEPS.findIndex((s) => s.id === "pm-received");
 
 async function orderContext(env: Env, rows: RowRec[], rownum: number): Promise<OrderCtx> {
   const own: any = await env.DB.prepare("SELECT rownum, parent FROM orders WHERE rownum = ?").bind(rownum).first();
   if (!own) return NOT_ORDER;
   const orderRow: number = own.parent ?? own.rownum;
   const main: any = await env.DB.prepare(
-    "SELECT held_at, cancelled_at, (SELECT COUNT(*) FROM orders c JOIN rows r ON r.rownum = c.rownum WHERE c.parent = o.rownum) AS extra FROM orders o WHERE o.rownum = ?"
+    "SELECT held_at, cancelled_at, (SELECT COUNT(*) FROM orders c JOIN rows r ON r.rownum = c.rownum WHERE c.parent = o.rownum) AS extra, " +
+      "(SELECT COUNT(*) FROM order_pos p WHERE p.order_row = o.rownum AND p.received IS NULL) AS pos_pending FROM orders o WHERE o.rownum = ?"
   ).bind(orderRow).first();
   const parentRec = own.parent ? rows.find((r) => r.rownum === own.parent) : undefined;
-  return { isOrder: true, orderRow, parent: parentRec ? JSON.parse(parentRec.data) : own.parent ? {} : null, held: Boolean(main?.held_at), cancelled: Boolean(main?.cancelled_at), extra: Number(main?.extra ?? 0) };
+  return { isOrder: true, orderRow, parent: parentRec ? JSON.parse(parentRec.data) : own.parent ? {} : null, held: Boolean(main?.held_at), cancelled: Boolean(main?.cancelled_at), extra: Number(main?.extra ?? 0), posPending: Number(main?.pos_pending ?? 0) };
 }
 
 // Checks a change to a register row against the order rules, wherever it comes from (the Orders
@@ -1678,6 +1688,7 @@ function checkOrderChange(user: User, hm: Map<string, string>, before: any, afte
   // On a further dispatch the order's own steps are those of the order's row.
   const own = stepsDone(after, hm);
   const done = ctx.parent ? stepsDone(ctx.parent, hm).map((d, i) => (i < DISPATCH_FROM ? d : own[i])) : own;
+  if (ctx.posPending) done[PM_RECEIVED_STEP] = false;
   ORDER_STEPS.forEach((step, i) => {
     const changed = step.columns.filter((c) => cleanText(cellOf(before, hm, c)) !== cleanText(cellOf(after, hm, c)));
     if (!changed.length) return;
@@ -1764,6 +1775,9 @@ async function loadOrders(env: Env) {
     exportsByEst.set(key, list);
   }
   const all = (results || []) as any[];
+  const { results: poRows } = await env.DB.prepare("SELECT id, order_row, expected, received, created_at, created_by FROM order_pos ORDER BY id").all();
+  const posOf = new Map<number, any[]>();
+  for (const p of (poRows || []) as any[]) posOf.set(p.order_row, [...(posOf.get(p.order_row) ?? []), p]);
   const childrenOf = new Map<number, any[]>();
   for (const r of all) if (r.parent) childrenOf.set(r.parent, [...(childrenOf.get(r.parent) ?? []), r]);
   const valuesOf = (data: any, columns: string[]) => Object.fromEntries(columns.map((c) => [c, isBlankCell(cellOf(data, hm, c)) ? null : cellOf(data, hm, c)]));
@@ -1772,6 +1786,13 @@ async function loadOrders(env: Env) {
     const data = JSON.parse(r.data);
     const done = stepsDone(data, hm);
     const text = (column: string) => textOf(data, column);
+    // Every PO: the first from the order's row, then the further ones.
+    const isoOf = (column: string) => (isBlankCell(cellOf(data, hm, column)) ? null : toIsoDate(cleanText(cellOf(data, hm, column))));
+    const pos = [
+      { n: 1, id: null, expected: isoOf("PM EXPECTED DATE"), received: isoOf("PM RECEIVED DATE") },
+      ...(posOf.get(r.rownum) ?? []).map((p, k) => ({ n: k + 2, id: p.id, expected: p.expected, received: p.received, createdBy: p.created_by })),
+    ];
+    if (pos.some((p) => !p.received)) done[PM_RECEIVED_STEP] = false;
     const held = r.held_at ? { at: r.held_at, by: r.held_by, reason: r.hold_reason || "" } : null;
     const cancelled = r.cancelled_at ? { at: r.cancelled_at, by: r.cancelled_by, reason: r.cancel_reason || "" } : null;
     const orderNext = ORDER_STEPS.slice(0, DISPATCH_FROM).find((_, i) => !done[i]) ?? null;
@@ -1809,6 +1830,7 @@ async function loadOrders(env: Env) {
       done,
       held,
       cancelled,
+      pos,
       dispatches,
       waiting,
       // The earliest step still open anywhere on the order; null once every dispatch is paid.
@@ -1941,6 +1963,77 @@ async function holdOrder(env: Env, user: User, body: any) {
     metaSet(env, "modified_at", now),
   ]);
   return { success: true, row: rownum };
+}
+
+// Purchase raises a further PO on an order, with the date its PM is expected, once the first PO is
+// raised and until production is done. Production then waits for every PO's PM.
+async function orderForPo(env: Env, rownum: any) {
+  if (!Number.isInteger(rownum)) throw new HttpError(422, "Send the order's 'row'.");
+  const order: any = await env.DB.prepare("SELECT o.rownum, o.parent, o.held_at, o.cancelled_at, r.data FROM orders o JOIN rows r ON r.rownum = o.rownum WHERE o.rownum = ?").bind(rownum).first();
+  if (!order || order.parent) throw new HttpError(404, `Row ${rownum} is not an order.`);
+  if (order.cancelled_at) throw new HttpError(409, "This order is cancelled. Sales can reopen it.");
+  if (order.held_at) throw new HttpError(409, "This order is on hold. Sales can take it off hold.");
+  const { headers } = await loadHeaders(env);
+  const hm = headerMapOf(headers);
+  const data = JSON.parse(order.data);
+  return { data, hm, est: cleanText(cellOf(data, hm, "EST NUMBER")) };
+}
+
+async function addPo(env: Env, user: User, body: any) {
+  if (!inTeam(user, "purchase")) throw new HttpError(403, "Only Purchase can raise a PO.");
+  const expected = orderValue("PM EXPECTED DATE", body?.expected);
+  if (expected === null) throw new HttpError(422, "Enter the date the PM is expected at the plant.");
+  const { data, hm, est } = await orderForPo(env, body?.row);
+  if (isBlankCell(cellOf(data, hm, "PM EXPECTED DATE"))) throw new HttpError(409, "Raise the first PO first.");
+  if (!isBlankCell(cellOf(data, hm, "PRODUCTION ACTUAL DATE"))) throw new HttpError(409, "Production is already done on this order.");
+  const count: any = await env.DB.prepare("SELECT COUNT(*) AS n FROM order_pos WHERE order_row = ?").bind(body.row).first();
+  const n = Number(count?.n ?? 0) + 2;
+  const now = new Date().toISOString();
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO order_pos(order_row, expected, received, created_at, created_by) VALUES (?, ?, NULL, ?, ?)").bind(body.row, expected, now, user.username),
+    auditStmt(env, user, "order.po", body.row, `Raised PO ${n} on EST ${est}: PM expected ${expected}`),
+    metaSet(env, "modified_at", now),
+  ]);
+  return { success: true, row: body.row, po: n };
+}
+
+// Purchase changes a further PO's expected date or enters (or clears) the date its PM was received.
+async function updatePo(env: Env, user: User, body: any) {
+  if (!inTeam(user, "purchase")) throw new HttpError(403, "Only Purchase can change a PO.");
+  const po: any = Number.isInteger(body?.id) ? await env.DB.prepare("SELECT * FROM order_pos WHERE id = ?").bind(body.id).first() : null;
+  if (!po) throw new HttpError(404, "That PO is no longer on the order.");
+  const { data, hm, est } = await orderForPo(env, po.order_row);
+  const expected = "expected" in body ? orderValue("PM EXPECTED DATE", body.expected) : po.expected;
+  const received = "received" in body ? orderValue("PM RECEIVED DATE", body.received) : po.received;
+  if (expected === null) throw new HttpError(422, "A PO needs the date its PM is expected.");
+  if (po.received && !received && !isBlankCell(cellOf(data, hm, "PRODUCTION EXPECTED DATE"))) {
+    throw new HttpError(409, "The PM received date cannot be cleared: production is already planned.");
+  }
+  if (expected === po.expected && received === po.received) return { success: true };
+  const changes: Record<string, any> = {};
+  if (expected !== po.expected) changes["PM EXPECTED DATE"] = { from: po.expected, to: expected };
+  if (received !== po.received) changes["PM RECEIVED DATE"] = { from: po.received, to: received };
+  await env.DB.batch([
+    env.DB.prepare("UPDATE order_pos SET expected = ?, received = ? WHERE id = ?").bind(expected, received, po.id),
+    auditStmt(env, user, "order.po", po.order_row, `Changed a PO on EST ${est}: ${Object.keys(changes).join(", ")}`, changes),
+    metaSet(env, "modified_at", new Date().toISOString()),
+  ]);
+  return { success: true };
+}
+
+// A further PO raised by mistake: Purchase removes it while its PM has not arrived.
+async function removePo(env: Env, user: User, body: any) {
+  if (!inTeam(user, "purchase")) throw new HttpError(403, "Only Purchase can remove a PO.");
+  const po: any = Number.isInteger(body?.id) ? await env.DB.prepare("SELECT * FROM order_pos WHERE id = ?").bind(body.id).first() : null;
+  if (!po) throw new HttpError(404, "That PO is no longer on the order.");
+  if (po.received) throw new HttpError(409, "Its PM has been received: clear that date first to remove the PO.");
+  const { est } = await orderForPo(env, po.order_row);
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM order_pos WHERE id = ?").bind(po.id),
+    auditStmt(env, user, "order.po", po.order_row, `Removed a PO from EST ${est} (PM expected ${po.expected})`),
+    metaSet(env, "modified_at", new Date().toISOString()),
+  ]);
+  return { success: true };
 }
 
 // Sales cancels an order (with an optional reason) or reopens it. A cancelled order stays on record,
@@ -2857,6 +2950,12 @@ async function route(request: Request, env: Env, url: URL): Promise<Response> {
         return json(await updateOrder(env, user, await readJson(request)));
       case "/api/orders/hold":
         return json(await holdOrder(env, user, await readJson(request)));
+      case "/api/orders/po":
+        return json(await addPo(env, user, await readJson(request)));
+      case "/api/orders/po/update":
+        return json(await updatePo(env, user, await readJson(request)));
+      case "/api/orders/po/remove":
+        return json(await removePo(env, user, await readJson(request)));
       case "/api/orders/cancel":
         return json(await cancelOrder(env, user, await readJson(request)));
       case "/api/orders/est":
