@@ -925,7 +925,7 @@ function orderNotifications(orders: any[], today: string) {
   const items: any[] = [];
   const dateOf = (value: any) => (value === null || value === undefined ? null : toIsoDate(cleanText(value)));
   for (const o of orders) {
-    if (o.held) continue;
+    if (o.held || o.cancelled) continue;
     const base = { kind: "order", row: o.row, est: cleanText(o.values["EST NUMBER"]), consignee: o.consignee, agent: o.agent };
     const expected = dateOf(o.values["PM EXPECTED DATE"]);
     const received = dateOf(o.values["PM RECEIVED DATE"]);
@@ -1652,18 +1652,18 @@ const stepsDone = (data: any, hm: Map<string, string>) =>
 // What the order rules need to know about a register row: whether it is an order's row or one of its
 // further dispatches (and then the order's row, whose steps come first), whether the order is on
 // hold, and how many further dispatches the order has.
-type OrderCtx = { isOrder: boolean; orderRow: number | null; parent: any | null; held: boolean; extra: number };
-const NOT_ORDER: OrderCtx = { isOrder: false, orderRow: null, parent: null, held: false, extra: 0 };
+type OrderCtx = { isOrder: boolean; orderRow: number | null; parent: any | null; held: boolean; cancelled: boolean; extra: number };
+const NOT_ORDER: OrderCtx = { isOrder: false, orderRow: null, parent: null, held: false, cancelled: false, extra: 0 };
 
 async function orderContext(env: Env, rows: RowRec[], rownum: number): Promise<OrderCtx> {
   const own: any = await env.DB.prepare("SELECT rownum, parent FROM orders WHERE rownum = ?").bind(rownum).first();
   if (!own) return NOT_ORDER;
   const orderRow: number = own.parent ?? own.rownum;
   const main: any = await env.DB.prepare(
-    "SELECT held_at, (SELECT COUNT(*) FROM orders c JOIN rows r ON r.rownum = c.rownum WHERE c.parent = o.rownum) AS extra FROM orders o WHERE o.rownum = ?"
+    "SELECT held_at, cancelled_at, (SELECT COUNT(*) FROM orders c JOIN rows r ON r.rownum = c.rownum WHERE c.parent = o.rownum) AS extra FROM orders o WHERE o.rownum = ?"
   ).bind(orderRow).first();
   const parentRec = own.parent ? rows.find((r) => r.rownum === own.parent) : undefined;
-  return { isOrder: true, orderRow, parent: parentRec ? JSON.parse(parentRec.data) : own.parent ? {} : null, held: Boolean(main?.held_at), extra: Number(main?.extra ?? 0) };
+  return { isOrder: true, orderRow, parent: parentRec ? JSON.parse(parentRec.data) : own.parent ? {} : null, held: Boolean(main?.held_at), cancelled: Boolean(main?.cancelled_at), extra: Number(main?.extra ?? 0) };
 }
 
 // Checks a change to a register row against the order rules, wherever it comes from (the Orders
@@ -1685,9 +1685,10 @@ function checkOrderChange(user: User, hm: Map<string, string>, before: any, afte
     const customsEst = step.id === "est" && !ctx.isOrder && inTeam(user, "customs");
     if (!inTeam(user, step.team) && !customsEst) throw new HttpError(403, `Only ${teamLabel(step.team)} can enter the ${step.label}.`);
     if (!ctx.isOrder) return;
+    if (ctx.cancelled) throw new HttpError(409, "This order is cancelled. Sales can reopen it.");
     if (ctx.held) throw new HttpError(409, "This order is on hold. Sales can take it off hold.");
     if (ctx.parent && i < DISPATCH_FROM) throw new HttpError(409, `The ${step.label} is entered on the order itself (row ${ctx.orderRow}), not on a further dispatch.`);
-    if (step.id === "est" && ctx.extra) throw new HttpError(409, `The EST number cannot change: the order has ${ctx.extra + 1} dispatches under it.`);
+    if (step.id === "est" && ctx.extra) throw new HttpError(409, `The order has ${ctx.extra + 1} dispatches: use Change EST, which changes it on all of them.`);
     const entered = changed.some((c) => !isBlankCell(cellOf(after, hm, c)));
     const waiting = ORDER_STEPS.slice(0, i).find((_, j) => !done[j]);
     if (entered && waiting) throw new HttpError(409, `The ${step.label} step can be entered once the ${waiting.label} step is done.`);
@@ -1729,7 +1730,7 @@ function orderValue(column: string, raw: any): any {
 async function rejectTakenEst(env: Env, rows: RowRec[], hm: Map<string, string>, est: any, ignoreRow?: number) {
   const key = estKey(est);
   if (!key) return;
-  const { results } = await env.DB.prepare("SELECT rownum FROM orders WHERE parent IS NULL").all();
+  const { results } = await env.DB.prepare("SELECT rownum FROM orders WHERE parent IS NULL AND cancelled_at IS NULL").all();
   const orderRows = new Set((results || []).map((o: any) => o.rownum));
   const other = rows.find((r) => r.rownum !== ignoreRow && orderRows.has(r.rownum) && estKey(cellOf(JSON.parse(r.data), hm, "EST NUMBER")) === key);
   if (other) throw new HttpError(409, `EST ${cleanText(est)} already has an order (row ${other.rownum}). Open it on the Orders page.`);
@@ -1743,7 +1744,7 @@ async function loadOrders(env: Env) {
   const { headers } = await loadHeaders(env);
   const hm = headerMapOf(headers);
   const { results } = await env.DB.prepare(
-    "SELECT o.rownum, o.parent, o.raised_at, o.raised_by, o.held_at, o.held_by, o.hold_reason, r.data FROM orders o JOIN rows r ON r.rownum = o.rownum ORDER BY o.raised_at DESC"
+    "SELECT o.rownum, o.parent, o.raised_at, o.raised_by, o.held_at, o.held_by, o.hold_reason, o.cancelled_at, o.cancelled_by, o.cancel_reason, r.data FROM orders o JOIN rows r ON r.rownum = o.rownum ORDER BY o.raised_at DESC"
   ).all();
   const textOf = (data: any, column: string) => (isBlankCell(cellOf(data, hm, column)) ? "" : cleanText(cellOf(data, hm, column)));
   const exportsByEst = new Map<string, any[]>();
@@ -1772,6 +1773,7 @@ async function loadOrders(env: Env) {
     const done = stepsDone(data, hm);
     const text = (column: string) => textOf(data, column);
     const held = r.held_at ? { at: r.held_at, by: r.held_by, reason: r.hold_reason || "" } : null;
+    const cancelled = r.cancelled_at ? { at: r.cancelled_at, by: r.cancelled_by, reason: r.cancel_reason || "" } : null;
     const orderNext = ORDER_STEPS.slice(0, DISPATCH_FROM).find((_, i) => !done[i]) ?? null;
     const dispatchRows = [{ rownum: r.rownum, data }, ...(childrenOf.get(r.rownum) ?? []).sort((a, b) => a.rownum - b.rownum).map((c) => ({ rownum: c.rownum, data: JSON.parse(c.data) }))];
     const dispatches = dispatchRows.map((d, k) => {
@@ -1789,7 +1791,7 @@ async function loadOrders(env: Env) {
     });
     // Everyone the order is waiting for now: one team for the order's own steps, or each dispatch's
     // next team, and Customs for each loaded dispatch with no declaration yet. Nobody while on hold.
-    const waiting = held ? [] : orderNext
+    const waiting = held || cancelled ? [] : orderNext
       ? [{ team: orderNext.team, step: orderNext.id, row: r.rownum, n: null }]
       : dispatches.flatMap((d) => [
           ...(d.nextStep ? [{ team: d.waitingFor, step: d.nextStep, row: d.row, n: d.n }] : []),
@@ -1806,6 +1808,7 @@ async function loadOrders(env: Env) {
       values: valuesOf(data, ORDER_COLUMNS),
       done,
       held,
+      cancelled,
       dispatches,
       waiting,
       // The earliest step still open anywhere on the order; null once every dispatch is paid.
@@ -1922,8 +1925,9 @@ async function holdOrder(env: Env, user: User, body: any) {
   if (!inTeam(user, "sales")) throw new HttpError(403, "Only Sales can put an order on hold.");
   const rownum = body?.row;
   if (!Number.isInteger(rownum) || typeof body?.hold !== "boolean") throw new HttpError(422, "Send the order's 'row' and 'hold' (true or false).");
-  const order: any = await env.DB.prepare("SELECT o.rownum, o.parent, o.held_at, r.data FROM orders o JOIN rows r ON r.rownum = o.rownum WHERE o.rownum = ?").bind(rownum).first();
+  const order: any = await env.DB.prepare("SELECT o.rownum, o.parent, o.held_at, o.cancelled_at, r.data FROM orders o JOIN rows r ON r.rownum = o.rownum WHERE o.rownum = ?").bind(rownum).first();
   if (!order || order.parent) throw new HttpError(404, `Row ${rownum} is not an order.`);
+  if (order.cancelled_at) throw new HttpError(409, "This order is cancelled. Reopen it first.");
   const { headers } = await loadHeaders(env);
   const est = cleanText(cellOf(JSON.parse(order.data), headerMapOf(headers), "EST NUMBER"));
   const reason = typeof body.reason === "string" ? body.reason.trim().replace(/\s+/g, " ").slice(0, 200) : "";
@@ -1939,6 +1943,72 @@ async function holdOrder(env: Env, user: User, body: any) {
   return { success: true, row: rownum };
 }
 
+// Sales cancels an order (with an optional reason) or reopens it. A cancelled order stays on record,
+// on its register rows, but no team can enter a step on it and nobody is notified; its EST may be
+// raised again as a new order. Reopening is refused if another order has taken the EST meanwhile.
+async function cancelOrder(env: Env, user: User, body: any) {
+  if (!inTeam(user, "sales")) throw new HttpError(403, "Only Sales can cancel an order.");
+  const rownum = body?.row;
+  if (!Number.isInteger(rownum) || typeof body?.cancel !== "boolean") throw new HttpError(422, "Send the order's 'row' and 'cancel' (true or false).");
+  const order: any = await env.DB.prepare("SELECT o.rownum, o.parent, o.cancelled_at, r.data FROM orders o JOIN rows r ON r.rownum = o.rownum WHERE o.rownum = ?").bind(rownum).first();
+  if (!order || order.parent) throw new HttpError(404, `Row ${rownum} is not an order.`);
+  if (body.cancel === Boolean(order.cancelled_at)) return { success: true, row: rownum };
+  const { headers } = await loadHeaders(env);
+  const hm = headerMapOf(headers);
+  const estValue = cellOf(JSON.parse(order.data), hm, "EST NUMBER");
+  const est = cleanText(estValue);
+  if (!body.cancel) await rejectTakenEst(env, await loadRows(env), hm, estValue, rownum);
+  const reason = typeof body.reason === "string" ? body.reason.trim().replace(/\s+/g, " ").slice(0, 200) : "";
+  const now = new Date().toISOString();
+  await env.DB.batch([
+    body.cancel
+      ? env.DB.prepare("UPDATE orders SET cancelled_at = ?, cancelled_by = ?, cancel_reason = ?, held_at = NULL, held_by = NULL, hold_reason = NULL WHERE rownum = ?").bind(now, user.username, reason || null, rownum)
+      : env.DB.prepare("UPDATE orders SET cancelled_at = NULL, cancelled_by = NULL, cancel_reason = NULL WHERE rownum = ?").bind(rownum),
+    auditStmt(env, user, body.cancel ? "order.cancel" : "order.reopen", rownum, body.cancel ? `Cancelled EST ${est}${reason ? `: ${reason}` : ""}` : `Reopened EST ${est}`),
+    metaSet(env, "modified_at", now),
+  ]);
+  return { success: true, row: rownum };
+}
+
+// Sales corrects an order's EST number. It changes on every register row that carries the old EST:
+// the order's row, its further dispatches and its export declarations, so they stay together.
+async function changeOrderEst(env: Env, user: User, body: any) {
+  if (!inTeam(user, "sales")) throw new HttpError(403, "Only Sales can change an EST number.");
+  const rownum = body?.row;
+  if (!Number.isInteger(rownum)) throw new HttpError(422, "Send the order's 'row'.");
+  const est = orderValue("EST NUMBER", body?.est);
+  if (est === null) throw new HttpError(422, "Enter the new EST number.");
+  const order: any = await env.DB.prepare("SELECT rownum, parent, cancelled_at FROM orders WHERE rownum = ?").bind(rownum).first();
+  if (!order || order.parent) throw new HttpError(404, `Row ${rownum} is not an order.`);
+  if (order.cancelled_at) throw new HttpError(409, "This order is cancelled. Reopen it first.");
+
+  const { headers } = await loadHeaders(env);
+  const hm = headerMapOf(headers);
+  const blHeader = hm.get("bl number");
+  const named = (column: string) => hm.get(column.toLowerCase()) ?? column;
+  const rows = await loadRows(env);
+  const main = rows.find((r) => r.rownum === rownum);
+  if (!main) throw new HttpError(404, `Row ${rownum} is no longer in the register.`);
+  const oldValue = cellOf(JSON.parse(main.data), hm, "EST NUMBER");
+  const oldKey = estKey(oldValue);
+  if (estKey(est) === oldKey) return { success: true, row: rownum, rowsUpdated: [] };
+  await rejectTakenEst(env, rows, hm, est, rownum);
+
+  const targets = rows.filter((r) => r.rownum === rownum || (oldKey && estKey(cellOf(JSON.parse(r.data), hm, "EST NUMBER")) === oldKey));
+  const stmts: any[] = [];
+  for (const r of targets) {
+    const before = JSON.parse(r.data);
+    const after = { ...before, [named("EST NUMBER")]: est };
+    stmts.push(
+      saveRowStmt(env, r.rownum, after, blHeader),
+      auditStmt(env, user, "order.est", r.rownum, `Changed EST ${cleanText(oldValue)} to ${cleanText(est)} on row ${r.rownum}`, diffFields(before, after))
+    );
+  }
+  stmts.push(metaSet(env, "modified_at", new Date().toISOString()));
+  await env.DB.batch(stmts);
+  return { success: true, row: rownum, rowsUpdated: targets.map((r) => r.rownum) };
+}
+
 // Dispatch adds a further dispatch to an order once production is done: a new register row with the
 // order's EST, consignee and agent, and its expected loading date. Each dispatch then gets its own
 // loading date, PL number, export declaration, invoice and payment.
@@ -1948,8 +2018,9 @@ async function addDispatch(env: Env, user: User, body: any) {
   if (!Number.isInteger(rownum)) throw new HttpError(422, "Send the order's 'row'.");
   const loadingExpected = orderValue("LOADING EXPECTED DATE", body?.loadingExpected);
   if (loadingExpected === null) throw new HttpError(422, "Enter the date this dispatch is expected to load.");
-  const order: any = await env.DB.prepare("SELECT rownum, parent, held_at FROM orders WHERE rownum = ?").bind(rownum).first();
+  const order: any = await env.DB.prepare("SELECT rownum, parent, held_at, cancelled_at FROM orders WHERE rownum = ?").bind(rownum).first();
   if (!order || order.parent) throw new HttpError(404, `Row ${rownum} is not an order.`);
+  if (order.cancelled_at) throw new HttpError(409, "This order is cancelled. Sales can reopen it.");
   if (order.held_at) throw new HttpError(409, "This order is on hold. Sales can take it off hold.");
 
   const { headers } = await loadHeaders(env);
@@ -2786,6 +2857,10 @@ async function route(request: Request, env: Env, url: URL): Promise<Response> {
         return json(await updateOrder(env, user, await readJson(request)));
       case "/api/orders/hold":
         return json(await holdOrder(env, user, await readJson(request)));
+      case "/api/orders/cancel":
+        return json(await cancelOrder(env, user, await readJson(request)));
+      case "/api/orders/est":
+        return json(await changeOrderEst(env, user, await readJson(request)));
       case "/api/orders/dispatch":
         return json(await addDispatch(env, user, await readJson(request)));
       case "/api/register/delete":

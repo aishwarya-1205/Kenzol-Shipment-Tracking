@@ -291,7 +291,10 @@ const ACTION_LABELS = {
   "order.update": "Order step",
   "order.dispatch": "Dispatch added",
   "order.hold": "Order on hold",
-  "order.release": "Order off hold"
+  "order.release": "Order off hold",
+  "order.cancel": "Order cancelled",
+  "order.reopen": "Order reopened",
+  "order.est": "EST changed"
 };
 const AUDIT_PAGE = 100;
 const show = (value) => (value === null || value === undefined || value === "" ? "blank" : String(value));

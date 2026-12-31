@@ -67,3 +67,6 @@
 .cheque-hits { margin: 0 0 12px; padding: 10px 14px; border: 1px solid var(--accent); border-radius: var(--radius); background: var(--accent-soft); font-size: 14px; }
 .cheque-hits ul { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 4px; }
 .cheque-hits li { display: flex; flex-wrap: wrap; gap: 10px; align-items: baseline; }
+
+/* Cancelled orders. */
+.badge-cancelled { background: var(--hover); color: var(--muted); text-decoration: line-through; }

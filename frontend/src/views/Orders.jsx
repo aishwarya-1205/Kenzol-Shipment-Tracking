@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Check, FileArrowUp, Lock, Pause, Play, Plus, X } from "@phosphor-icons/react";
+import { ArrowCounterClockwise, Check, FileArrowUp, Lock, Pause, PencilSimple, Play, Plus, X, XCircle } from "@phosphor-icons/react";
 import { Notice, SearchField, Spinner } from "../components.jsx";
 import { apiRequest, formatDate, inTeam, timeAgo } from "../lib.js";
 import { ShipLoader } from "../Animations.jsx";
@@ -35,6 +35,7 @@ const TABS = [
   { id: "mine", label: "Waiting for me" },
   { id: "open", label: "In progress" },
   { id: "done", label: "Completed" },
+  { id: "cancelled", label: "Cancelled" },
   { id: "all", label: "All" },
   { id: "board", label: "Order status" }
 ];
@@ -62,6 +63,7 @@ const dispatchName = (order, d) => (order.dispatches.length > 1 ? `Dispatch ${d.
 function WaitingBadges({ order, data, max = 3 }) {
   const teamLabel = (id) => data.teams.find((t) => t.id === id)?.label ?? id;
   const stepLabel = (id) => (id === "export-docs" ? "Export declaration" : data.steps.find((s) => s.id === id)?.label ?? id);
+  if (order.cancelled) return <span className="badge badge-cancelled" title={order.cancelled.reason || undefined}>Cancelled</span>;
   if (order.held) return <span className="badge badge-hold" title={order.held.reason || undefined}>On hold</span>;
   if (!order.waiting.length) return order.nextStep ? null : <span className="badge badge-ok">Completed</span>;
   const shown = order.waiting.slice(0, max);
@@ -80,6 +82,15 @@ function WaitingBadges({ order, data, max = 3 }) {
   );
 }
 
+// Which list an order is in: cancelled orders only under Cancelled (and All); the board leaves them out.
+const inTab = (o, tab) =>
+  tab === "all" ? true
+  : tab === "cancelled" ? Boolean(o.cancelled)
+  : o.cancelled ? false
+  : tab === "open" ? Boolean(o.nextStep)
+  : tab === "done" ? !o.nextStep
+  : true;
+
 // openOrderRow is the order open from the link (#orders/<row>); onOpenOrder(row | null) opens or closes one.
 // onOpenRow is null for those who cannot open the register (everyone but Customs and admins);
 // onUploadExport(est, dispatch), for Customs, opens the scan page with the order's EST filled in
@@ -96,14 +107,15 @@ export function OrdersView({ data, error, user, onReload, onOpenRow, openOrderRo
   const teamLabel = (id) => data?.teams.find((t) => t.id === id)?.label ?? id;
   const counts = useMemo(() => ({
     mine: mine.length,
-    open: (data?.orders || []).filter((o) => o.nextStep).length,
-    done: (data?.orders || []).filter((o) => !o.nextStep).length,
+    open: (data?.orders || []).filter((o) => inTab(o, "open")).length,
+    done: (data?.orders || []).filter((o) => inTab(o, "done")).length,
+    cancelled: (data?.orders || []).filter((o) => inTab(o, "cancelled")).length,
     all: data?.orders.length || 0,
     board: data?.orders.length || 0
   }), [data, mine]);
 
   const needle = query.trim().toUpperCase();
-  const shown = (tab === "mine" ? mine : (data?.orders || []).filter((o) => tab === "all" || tab === "board" || (tab === "open" ? o.nextStep : !o.nextStep)))
+  const shown = (tab === "mine" ? mine : (data?.orders || []).filter((o) => inTab(o, tab)))
     .filter((o) => !needle || [
       o.values["EST NUMBER"], o.consignee, o.agent, ...o.exports.map((e) => e.exitNo),
       ...o.dispatches.flatMap((d) => [d.values["PL NUMBER"], d.values["INVOICE NUMBER"]])
@@ -245,7 +257,8 @@ function StatusBoard({ orders, data, onOpen }) {
                   })}
                   <td className="nowrap">{exits.length ? exits.join(", ") : <span className="muted">None yet</span>}</td>
                   <td className="nowrap">
-                    {o.held ? <span className="badge badge-hold">On hold</span>
+                    {o.cancelled ? <span className="badge badge-cancelled">Cancelled</span>
+                      : o.held ? <span className="badge badge-hold">On hold</span>
                       : mine.waiting.length ? <WaitingBadges order={mine} data={data} />
                       : <span className="badge badge-ok">{d.nextStep === null && !o.done.slice(0, dispatchFromOf(data)).includes(false) ? "Completed" : "–"}</span>}
                   </td>
@@ -279,7 +292,9 @@ function OrderPanel({ order, data, user, onClose, onSaved, onOpenRow, onUploadEx
   const orderSteps = data.steps.slice(0, from);
   const dispatchSteps = data.steps.slice(from);
   const orderDone = order.done.slice(0, from).every(Boolean);
-  const held = Boolean(order.held);
+  const cancelled = Boolean(order.cancelled);
+  // Nothing can be entered on a cancelled order, as on one on hold.
+  const held = Boolean(order.held) || cancelled;
   const isSales = inTeam(user, "sales");
   const mayAdd = inTeam(user, "dispatch") && !held && orderDone && order.dispatches.every((d) => d.values["LOADING EXPECTED DATE"]);
   const own = new Set(order.dispatches.map((d) => d.row));
@@ -300,8 +315,25 @@ function OrderPanel({ order, data, user, onClose, onSaved, onOpenRow, onUploadEx
     }
   }
 
+  function changeEst() {
+    const others = new Set([...order.dispatches.map((d) => d.row), ...order.exports.map((e) => e.row)]);
+    others.delete(order.row);
+    const also = others.size ? `\n\nIt also changes on this order's ${others.size} other register ${others.size === 1 ? "row" : "rows"} (dispatches and export declarations).` : "";
+    const est = window.prompt(`New EST number for this order (now ${order.values["EST NUMBER"]}).${also}`, String(order.values["EST NUMBER"] ?? ""));
+    if (est !== null && est.trim() && est.trim() !== String(order.values["EST NUMBER"])) act("est", "/api/orders/est", { row: order.row, est: est.trim() });
+  }
+
+  function toggleCancel() {
+    if (cancelled) {
+      if (window.confirm(`Reopen EST ${order.values["EST NUMBER"]}? The teams carry on from where it stopped.`)) act("cancel", "/api/orders/cancel", { row: order.row, cancel: false });
+      return;
+    }
+    const reason = window.prompt(`Cancel EST ${order.values["EST NUMBER"]}? It stays on record, but no team can enter anything on it and nobody is notified. Sales can reopen it.\n\nReason (optional):`, "");
+    if (reason !== null) act("cancel", "/api/orders/cancel", { row: order.row, cancel: true, reason });
+  }
+
   function toggleHold() {
-    if (held) {
+    if (order.held) {
       act("hold", "/api/orders/hold", { row: order.row, hold: false });
       return;
     }
@@ -317,7 +349,7 @@ function OrderPanel({ order, data, user, onClose, onSaved, onOpenRow, onUploadEx
       orderValues={order.values}
       done={done[i]}
       unlocked={unlocked}
-      mayEdit={unlocked && !held && inTeam(user, step.team)}
+      mayEdit={unlocked && !held && step.id !== "est" && inTeam(user, step.team)}
       teamLabel={teamLabel}
       saving={saving === key}
       disabled={Boolean(saving)}
@@ -330,23 +362,42 @@ function OrderPanel({ order, data, user, onClose, onSaved, onOpenRow, onUploadEx
       <div className="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="order-title">
         <header className="modal-head">
           <div>
-            <h2 id="order-title">EST {order.values["EST NUMBER"]} {held && <span className="badge badge-hold">On hold</span>}</h2>
+            <h2 id="order-title">
+              EST {order.values["EST NUMBER"]}{" "}
+              {cancelled ? <span className="badge badge-cancelled">Cancelled</span> : order.held && <span className="badge badge-hold">On hold</span>}
+            </h2>
             <p className="muted">
               {[order.consignee, order.agent].filter(Boolean).join(" · ") || "No consignee yet"}
               {onOpenRow && <>{" · "}<button className="link-btn" onClick={() => { onClose(); onOpenRow(order.row); }}>Register row {order.row}</button></>}
             </p>
           </div>
           <div className="order-head-actions">
+            {isSales && !cancelled && (
+              <>
+                <button className="btn btn-sm" disabled={Boolean(saving)} onClick={changeEst}>
+                  {saving === "est" ? <Spinner /> : <PencilSimple size={14} />} Change EST
+                </button>
+                <button className="btn btn-sm" disabled={Boolean(saving)} onClick={toggleHold}>
+                  {saving === "hold" ? <Spinner /> : order.held ? <Play size={14} /> : <Pause size={14} />} {order.held ? "Take off hold" : "Put on hold"}
+                </button>
+              </>
+            )}
             {isSales && (
-              <button className="btn btn-sm" disabled={Boolean(saving)} onClick={toggleHold}>
-                {saving === "hold" ? <Spinner /> : held ? <Play size={14} /> : <Pause size={14} />} {held ? "Take off hold" : "Put on hold"}
+              <button className={`btn btn-sm ${cancelled ? "" : "btn-danger"}`} disabled={Boolean(saving)} onClick={toggleCancel}>
+                {saving === "cancel" ? <Spinner /> : cancelled ? <ArrowCounterClockwise size={14} /> : <XCircle size={14} />} {cancelled ? "Reopen order" : "Cancel order"}
               </button>
             )}
             <button className="icon-btn" onClick={onClose} aria-label="Close"><X size={16} /></button>
           </div>
         </header>
         <div className="modal-body">
-          {held && (
+          {cancelled && (
+            <p className="order-hold" role="status">
+              <strong>Cancelled</strong> on {formatDate(order.cancelled.at)} by {order.cancelled.by}{order.cancelled.reason ? `: ${order.cancelled.reason}` : "."}{" "}
+              Nothing can be entered on it. Sales can reopen it.
+            </p>
+          )}
+          {order.held && (
             <p className="order-hold" role="status">
               <strong>On hold</strong> since {formatDate(order.held.at)} by {order.held.by}{order.held.reason ? `: ${order.held.reason}` : "."}{" "}
               No team can enter a step until Sales takes it off hold.

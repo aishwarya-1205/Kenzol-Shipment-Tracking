@@ -106,5 +106,8 @@ CREATE TABLE IF NOT EXISTS orders (
   parent      INTEGER,               -- a further dispatch of an order: the order's row
   held_at     TEXT,                  -- set while Sales has the order on hold
   held_by     TEXT,
-  hold_reason TEXT
+  hold_reason TEXT,
+  cancelled_at  TEXT,                -- set while Sales has the order cancelled
+  cancelled_by  TEXT,
+  cancel_reason TEXT
 );

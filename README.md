@@ -71,6 +71,8 @@ An order goes through these steps strictly in that order: the **Orders** page sh
 
 **Export declarations.** Once a dispatch's loading is done, Customs is notified to upload its export declaration. **Upload export declaration** on that dispatch opens the scan page with the EST filled in, and the declaration is saved on that dispatch's row. Any further declaration under the same EST becomes a new register row, and the order lists them all under **Export declarations**.
 
+**Change EST, hold, cancel.** Sales has three buttons on an order. **Change EST** corrects the EST number on the order's row and on every register row with the old EST (its dispatches and export declarations), refused if another open order has the new one (`POST /api/orders/est`). **Cancel order** keeps the order on record but stops all steps and notifications; its EST may be raised again, and **Reopen order** brings it back unless another order has taken the EST (`POST /api/orders/cancel`).
+
 **On hold.** Sales can put an order on hold (with an optional reason) and take it off hold. While it is on hold no team can enter a step or add a dispatch, and nobody is notified about it (`POST /api/orders/hold`).
 
 Each hand-off notifies the next team in the bell's **Orders** tab (Purchase when the EST is raised, Production once the PM is received, Dispatch once production is done, Customs once loading is done, Accounts once the PL number is in), and Production is also told the PM expected date as soon as the PO is raised. A notification clears when its step is entered; order notifications go only to members of that team, not to admins outside it. Arrival and refund reminders go to Customs ([worker/index.ts](worker/index.ts), `orderNotifications`, `forUser`).
@@ -106,6 +108,7 @@ npm run db:schema   # only when schema.sql gained tables; it never drops or chan
 # a change to an existing table comes as a file in migrations/: run each new one once, before deploying
 #   npx wrangler d1 execute kenzol --remote --file=migrations/2026-12-05-order-teams.sql
 #   npx wrangler d1 execute kenzol --remote --file=migrations/2026-12-28-dispatches-hold.sql
+#   npx wrangler d1 execute kenzol --remote --file=migrations/2026-12-31-order-cancel.sql
 npm run build       # builds frontend/dist
 npm run deploy      # wrangler deploy
 ```
