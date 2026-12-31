@@ -289,8 +289,6 @@ function OrderPanel({ order, data, user, onClose, onSaved, onOpenRow, onUploadEx
   const [error, setError] = useState(null);
   const [adding, setAdding] = useState(false);
   const [loadingDate, setLoadingDate] = useState("");
-  const [addingPo, setAddingPo] = useState(false);
-  const [poDate, setPoDate] = useState("");
   useEscape(onClose, saving);
 
   const from = dispatchFromOf(data);
@@ -303,8 +301,6 @@ function OrderPanel({ order, data, user, onClose, onSaved, onOpenRow, onUploadEx
   const isSales = inTeam(user, "sales");
   const mayAdd = inTeam(user, "dispatch") && !held && orderDone && order.dispatches.every((d) => d.values["LOADING EXPECTED DATE"]);
   const isPurchase = inTeam(user, "purchase");
-  const extraPos = order.pos.slice(1);
-  const mayAddPo = isPurchase && !held && Boolean(order.values["PM EXPECTED DATE"]) && !order.values["PRODUCTION ACTUAL DATE"];
   const own = new Set(order.dispatches.map((d) => d.row));
   const extraExports = order.exports.filter((e) => !own.has(e.row));
 
@@ -352,7 +348,7 @@ function OrderPanel({ order, data, user, onClose, onSaved, onOpenRow, onUploadEx
   const stepItem = (step, i, current, done, unlocked, row, key) => (
     <OrderStep
       key={key}
-      step={order.pos.length > 1 && (step.id === "pm-ordered" || step.id === "pm-received") ? { ...step, label: `${step.label} · PO 1` } : step}
+      step={step}
       current={current}
       orderValues={order.values}
       done={done[i]}
@@ -414,49 +410,25 @@ function OrderPanel({ order, data, user, onClose, onSaved, onOpenRow, onUploadEx
           {error && <p className="form-error" role="alert">{error}</p>}
           <ol className="order-steps">
             {orderSteps.map((step, i) => {
-              // The first PO's PM received shows its own state; the order's step waits for every PO.
-              const done = step.id === "pm-received" ? order.done.map((d, j) => (j === i ? Boolean(order.values["PM RECEIVED DATE"]) : d)) : order.done;
               const unlocked = order.done.slice(0, i).every(Boolean);
-              const items = [stepItem(step, i, order.values, done, unlocked, order.row, step.id)];
-              if (step.id === "pm-received") {
-                for (const po of extraPos) {
-                  items.push(
-                    <PoCard
-                      key={`po${po.id}`}
-                      po={po}
-                      mayEdit={isPurchase && !held}
-                      saving={saving === `po${po.id}`}
-                      disabled={Boolean(saving)}
-                      onSave={(values) => act(`po${po.id}`, "/api/orders/po/update", { id: po.id, ...values })}
-                      onRemove={() => { if (window.confirm(`Remove PO ${po.n}?`)) act(`po${po.id}`, "/api/orders/po/remove", { id: po.id }); }}
-                    />
-                  );
-                }
-                if (mayAddPo) {
-                  items.push(
-                    <li key="add-po" className="order-add-po">
-                      {addingPo ? (
-                        <form
-                          className="order-step-form"
-                          onSubmit={async (event) => {
-                            event.preventDefault();
-                            if (await act("po", "/api/orders/po", { row: order.row, expected: poDate })) { setAddingPo(false); setPoDate(""); }
-                          }}
-                        >
-                          <label className="form-field"><span>PO {order.pos.length + 1}: PM expected at the plant on</span>
-                            <input type="date" value={poDate} onChange={(event) => setPoDate(event.target.value)} required disabled={Boolean(saving)} />
-                          </label>
-                          <button type="submit" className="btn btn-primary" disabled={Boolean(saving) || !poDate}>{saving === "po" && <Spinner />} Add PO</button>
-                          <button type="button" className="btn" onClick={() => setAddingPo(false)} disabled={Boolean(saving)}>Cancel</button>
-                        </form>
-                      ) : (
-                        <button className="btn btn-sm" onClick={() => setAddingPo(true)}><Plus size={14} /> Add PO</button>
-                      )}
-                    </li>
-                  );
-                }
+              if (step.id === "pm-ordered" || step.id === "pm-received") {
+                const Step = step.id === "pm-ordered" ? PoRaisedStep : PmReceivedStep;
+                return (
+                  <Step
+                    key={step.id}
+                    step={step}
+                    order={order}
+                    done={order.done[i]}
+                    unlocked={unlocked}
+                    mayEdit={unlocked && !held && isPurchase}
+                    teamLabel={teamLabel}
+                    saving={saving}
+                    disabled={Boolean(saving)}
+                    act={act}
+                  />
+                );
               }
-              return items;
+              return stepItem(step, i, order.values, order.done, unlocked, order.row, step.id);
             })}
           </ol>
 
@@ -533,39 +505,126 @@ function OrderPanel({ order, data, user, onClose, onSaved, onOpenRow, onUploadEx
   );
 }
 
-// A further PO on the order: the date its PM is expected, then the date it was received.
-function PoCard({ po, mayEdit, saving, disabled, onSave, onRemove }) {
-  const [expected, setExpected] = useState(po.expected || "");
-  const [received, setReceived] = useState(po.received || "");
-  useEffect(() => { setExpected(po.expected || ""); setReceived(po.received || ""); }, [po.expected, po.received]);
-  const changed = {};
-  if (expected !== (po.expected || "")) changed.expected = expected;
-  if (received !== (po.received || "")) changed.received = received;
-  const done = Boolean(po.received);
+// Saving one PO's date: the first PO's dates are columns of the order's row, a further PO is its own record.
+const savePo = (act, order, po, column, value) =>
+  po.id
+    ? act(`po${po.n}`, "/api/orders/po/update", { id: po.id, [column === "PM EXPECTED DATE" ? "expected" : "received"]: value })
+    : act(`po${po.n}`, "/api/orders/update", { row: order.row, values: { [column]: value }, original: { [column]: order.values[column] ?? null } });
+
+function StepHead({ step, done, unlocked, mayEdit, teamLabel, status }) {
   return (
-    <li className={`order-step ${done ? "is-done" : ""} ${!done && mayEdit ? "is-mine" : ""}`}>
-      <div className="order-step-head">
-        <span className="order-step-mark" aria-hidden="true">{done ? <Check size={12} weight="bold" /> : null}</span>
-        <strong>PO {po.n}</strong>
-        <span className="muted">Purchase</span>
-        <span className={`badge ${done ? "badge-ok" : mayEdit ? "badge-accent" : "badge-wait"}`}>{done ? "PM received" : mayEdit ? "Waiting for you" : "PM expected"}</span>
+    <div className="order-step-head">
+      <span className="order-step-mark" aria-hidden="true">{done ? <Check size={12} weight="bold" /> : !unlocked ? <Lock size={11} /> : null}</span>
+      <strong>{step.label}</strong>
+      <span className="muted">{teamLabel(step.team)}</span>
+      <span className={`badge ${done ? "badge-ok" : unlocked && mayEdit ? "badge-accent" : "badge-wait"}`}>{status}</span>
+    </div>
+  );
+}
+
+// One line per PO: its date, editable by Purchase, saved on its own.
+// value: the saved date; start: what the input begins with when nothing is saved yet.
+function PoDateLine({ label, hint, value, start = "", mayEdit, disabled, saving, button, onSave, onRemove }) {
+  const [date, setDate] = useState(value || start);
+  useEffect(() => setDate(value || start), [value, start]);
+  if (!mayEdit) {
+    return (
+      <div className="po-line">
+        <strong>{label}</strong>
+        <span>{value ? formatDate(value) : <span className="muted">Not yet</span>}</span>
+        {hint && <span className="muted">{hint}</span>}
       </div>
-      {mayEdit ? (
-        <form className="order-step-form" onSubmit={(event) => { event.preventDefault(); if (Object.keys(changed).length) onSave(changed); }}>
-          <label className="form-field"><span>PM expected at the plant on</span>
-            <input type="date" value={expected} onChange={(event) => setExpected(event.target.value)} required disabled={disabled} />
-          </label>
-          <label className="form-field"><span>PM received on</span>
-            <input type="date" value={received} onChange={(event) => setReceived(event.target.value)} disabled={disabled} />
-          </label>
-          <button type="submit" className="btn btn-primary" disabled={disabled || !Object.keys(changed).length}>{saving && <Spinner />} Save</button>
-          {!done && !received && <button type="button" className="btn" onClick={onRemove} disabled={disabled}>Remove</button>}
-        </form>
-      ) : (
-        <dl className="order-step-values">
-          <div><dt>PM expected at the plant on</dt><dd>{po.expected ? formatDate(po.expected) : <span className="muted">Not entered</span>}</dd></div>
-          <div><dt>PM received on</dt><dd>{po.received ? formatDate(po.received) : <span className="muted">Not yet</span>}</dd></div>
-        </dl>
+    );
+  }
+  return (
+    <form className="po-line" onSubmit={(event) => { event.preventDefault(); if (date && date !== (value || "")) onSave(date); }}>
+      <strong>{label}</strong>
+      <input type="date" value={date} onChange={(event) => setDate(event.target.value)} disabled={disabled} aria-label={label} />
+      <button type="submit" className="btn btn-sm btn-primary" disabled={disabled || !date || date === (value || "")}>{saving && <Spinner />} {button(Boolean(value))}</button>
+      {onRemove && <button type="button" className="btn btn-sm" onClick={onRemove} disabled={disabled}>Remove</button>}
+      {hint && <span className="muted">{hint}</span>}
+    </form>
+  );
+}
+
+// PO raised: every PO with the date its PM is expected at the plant, and Purchase adds more with +.
+function PoRaisedStep({ step, order, done, unlocked, mayEdit, teamLabel, saving, disabled, act }) {
+  const [adding, setAdding] = useState(false);
+  const [date, setDate] = useState("");
+  const first = order.pos[0];
+  const several = order.pos.length > 1;
+  const mayAdd = mayEdit && Boolean(first.expected) && !order.values["PRODUCTION ACTUAL DATE"];
+  const status = done ? (several ? `${order.pos.length} POs raised` : "Done") : !unlocked ? "Not yet" : mayEdit ? "Waiting for you" : `Waiting for ${teamLabel(step.team)}`;
+  return (
+    <li className={`order-step ${done ? "is-done" : ""} ${!unlocked ? "is-locked" : ""} ${unlocked && !done && mayEdit ? "is-mine" : ""}`}>
+      <StepHead step={step} done={done} unlocked={unlocked} mayEdit={mayEdit} teamLabel={teamLabel} status={status} />
+      {unlocked && (
+        <div className="po-lines">
+          {order.pos.map((po) => (
+            <PoDateLine
+              key={po.n}
+              label={several || po.n > 1 ? `PO ${po.n}: PM expected on` : "PM expected at the plant on"}
+              value={po.expected}
+              mayEdit={mayEdit && !po.received}
+              disabled={disabled}
+              saving={saving === `po${po.n}`}
+              button={(has) => (has ? "Save" : "Raise PO")}
+              onSave={(value) => savePo(act, order, po, "PM EXPECTED DATE", value)}
+              onRemove={po.id && !po.received ? () => { if (window.confirm(`Remove PO ${po.n}?`)) act(`po${po.n}`, "/api/orders/po/remove", { id: po.id }); } : null}
+            />
+          ))}
+          {mayAdd && (adding ? (
+            <form
+              className="po-line"
+              onSubmit={async (event) => {
+                event.preventDefault();
+                if (await act("po-add", "/api/orders/po", { row: order.row, expected: date })) { setAdding(false); setDate(""); }
+              }}
+            >
+              <strong>PO {order.pos.length + 1}: PM expected on</strong>
+              <input type="date" value={date} onChange={(event) => setDate(event.target.value)} required disabled={disabled} autoFocus aria-label={`PO ${order.pos.length + 1}: PM expected on`} />
+              <button type="submit" className="btn btn-sm btn-primary" disabled={disabled || !date}>{saving === "po-add" && <Spinner />} Add PO</button>
+              <button type="button" className="btn btn-sm" onClick={() => { setAdding(false); setDate(""); }} disabled={disabled}>Cancel</button>
+            </form>
+          ) : (
+            <button type="button" className="btn btn-sm po-add" onClick={() => setAdding(true)} disabled={disabled}><Plus size={14} /> Add PO</button>
+          ))}
+        </div>
+      )}
+    </li>
+  );
+}
+
+// PM received: the day each PO's PM arrived, entered PO by PO. Production can plan once all are in.
+function PmReceivedStep({ step, order, done, unlocked, mayEdit, teamLabel, saving, disabled, act }) {
+  const several = order.pos.length > 1;
+  const received = order.pos.filter((po) => po.received).length;
+  const status = done ? "Done"
+    : !unlocked ? "Not yet"
+    : several && received ? `${received} of ${order.pos.length} received`
+    : mayEdit ? "Waiting for you" : `Waiting for ${teamLabel(step.team)}`;
+  return (
+    <li className={`order-step ${done ? "is-done" : ""} ${!unlocked ? "is-locked" : ""} ${unlocked && !done && mayEdit ? "is-mine" : ""}`}>
+      <StepHead step={step} done={done} unlocked={unlocked} mayEdit={mayEdit} teamLabel={teamLabel} status={status} />
+      {unlocked && (
+        <div className="po-lines">
+          {order.pos.map((po) => (
+            <PoDateLine
+              key={po.n}
+              label={several ? `PO ${po.n}: received on` : "PM received on"}
+              hint={po.expected ? `Expected ${formatDate(po.expected)}` : ""}
+              // Starts at today, so the usual case is one click; another day can be picked.
+              value={po.received}
+              start={todayIso()}
+              mayEdit={mayEdit}
+              disabled={disabled}
+              saving={saving === `po${po.n}`}
+              button={() => (po.received ? "Save" : "PM received")}
+              onSave={(value) => savePo(act, order, po, "PM RECEIVED DATE", value)}
+            />
+          ))}
+          {!done && unlocked && <p className="muted order-step-hint">{several ? "Production is told once every PO's PM is received." : "Saving tells Production."}</p>}
+        </div>
       )}
     </li>
   );

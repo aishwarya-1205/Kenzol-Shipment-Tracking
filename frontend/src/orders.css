@@ -71,5 +71,9 @@
 /* Cancelled orders. */
 .badge-cancelled { background: var(--hover); color: var(--muted); text-decoration: line-through; }
 
-/* Further POs of an order. */
-.order-add-po { list-style: none; }
+/* The POs of an order: one line each in PO raised and PM received. */
+.po-lines { display: grid; gap: 8px; margin: 10px 0 0 26px; }
+.po-line { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 14px; }
+.po-line strong { min-width: 170px; font-weight: 500; }
+.po-line input[type="date"] { width: auto; }
+.po-add { justify-self: start; }
