@@ -1,7 +1,7 @@
 import { useDeferredValue, useMemo, useState } from "react";
 import { CaretDown, DownloadSimple } from "@phosphor-icons/react";
 import { SearchField, ShipmentTable, hasCheque } from "../components.jsx";
-import { ALERT_DAYS, matchesQuery, timeAgo } from "../lib.js";
+import { ALERT_DAYS, formatAmount, formatDate, matchesQuery, timeAgo } from "../lib.js";
 
 const COLUMNS = ["est", "date", "exitNo", "cheque", "agent", "eta", "bl", "telex", "payment", "refund"];
 
@@ -60,6 +60,14 @@ export function Dashboard({ data, onOpen }) {
       .sort((a, b) => when(b).localeCompare(when(a)) || b.row - a.row);
   }, [inPeriod, filter, needle]);
 
+  // A cheque number typed in the search: the rows with exactly that cheque, to show their ID (Exit No).
+  const chequeKey = (value) => String(value ?? "").replace(/\D/g, "").replace(/^0+/, "");
+  const chequeHits = useMemo(() => {
+    const wanted = chequeKey(needle);
+    if (!wanted || !/^[\d\s/-]+$/.test(needle)) return [];
+    return (shipments || []).filter((s) => String(s.chequeNumber ?? "").split(/[\s/,&-]+/).some((part) => chequeKey(part) === wanted));
+  }, [shipments, needle]);
+
   return (
     <section className="view">
       <header className="view-head">
@@ -101,8 +109,26 @@ export function Dashboard({ data, onOpen }) {
             </button>
           ))}
         </div>
-        <SearchField value={query} onChange={setQuery} placeholder="Search BL, EST, exit, agent…" />
+        <SearchField value={query} onChange={setQuery} placeholder="Search BL, EST, exit, cheque no., agent…" />
       </div>
+
+      {chequeHits.length > 0 && (
+        <div className="cheque-hits" role="status">
+          <strong>Cheque {query.trim()}</strong>
+          <ul>
+            {chequeHits.map((s) => (
+              <li key={s.row}>
+                <button className="link-btn" onClick={() => onOpen(s)}>
+                  ID <span className="mono">{s.exitNo || `row ${s.row}`}</span>
+                </button>
+                <span className="muted">
+                  {[s.date && formatDate(String(s.date).slice(0, 10)), s.consignee, s.chequeAmount !== null && s.chequeAmount !== undefined ? formatAmount(s.chequeAmount) : "", s.refundStatus ? `Refund ${s.refundStatus.toLowerCase()}` : "Refund pending"].filter(Boolean).join(" · ")}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       <ShipmentTable rows={rows} columns={COLUMNS} onOpen={onOpen} empty={shipments ? "No shipments match." : "Loading…"} />
       <p className="hint muted">Select a row to update the cheque amount, cheque issue date, telex, payment or refund status. Rows marked released or received leave the pending tabs.</p>

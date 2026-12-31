@@ -52,7 +52,7 @@ export function DocumentsView({ version, onOpenRow }) {
     if (folder === "unsaved" && doc.rownum !== null) return false;
     if (folder !== "all" && folder !== "unsaved" && monthKey(doc.scannedAt) !== folder) return false;
     if (!needle) return true;
-    return [doc.filename, doc.exitNo, doc.scannedBy, doc.rownum ? `row ${doc.rownum}` : ""].join(" ").toLowerCase().includes(needle);
+    return [doc.filename, doc.exitNo, doc.est && `EST ${doc.est}`, doc.cheque && `cheque ${doc.cheque}`, doc.scannedBy, doc.rownum ? `row ${doc.rownum}` : ""].join(" ").toLowerCase().includes(needle);
   });
 
   const folderList = [
@@ -82,7 +82,7 @@ export function DocumentsView({ version, onOpenRow }) {
 
         <div className="docs-main">
           <div className="toolbar">
-            <SearchField value={query} onChange={setQuery} placeholder="Search file name, Exit No, person…" label="Search documents" />
+            <SearchField value={query} onChange={setQuery} placeholder="Search EST, Exit No, cheque no., file name…" label="Search documents" />
             <span className="muted">{shown.length} {shown.length === 1 ? "document" : "documents"}</span>
           </div>
 
@@ -107,6 +107,7 @@ export function DocumentsView({ version, onOpenRow }) {
                     </a>
                     <div className="doc-meta">
                       {doc.exitNo && <span className="mono">{doc.exitNo}</span>}
+                      {(doc.est || doc.cheque) && <span className="muted">{[doc.est && `EST ${doc.est}`, doc.cheque && `Cheque ${doc.cheque}`].filter(Boolean).join(" · ")}</span>}
                       <span className="muted" title={formatDate(doc.scannedAt.slice(0, 10))}>
                         {timeAgo(doc.scannedAt)} · {doc.scannedBy}
                       </span>

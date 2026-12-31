@@ -127,14 +127,20 @@ VEHICLE = re.compile(r"\bVEH\w*\.?\s*N[O0]\.?\s*[:.]?\s*(.+?)(?=\s+NEED\b|\s*;|\
 # The end of the registrations: "NEED n BIG SEAL;", or a "NEE" cut off at the end of the line.
 VEHICLE_END = re.compile(r"\bNEED\b|\bNEE\s*$|;|\bBIG\s+SEAL", re.I)
 # A registration as these forms print it: "18627-DXB" or "98237-AJMAN" (number, emirate) or "82-SYR-33814" (code,
-# country, number). Only this much of each "/"-separated part is kept: the OCR sometimes runs the
-# next box into the line, which put a consignee's name or a stray "NEE" in the vehicle number.
-PLATE = re.compile(r"\d{1,3}\s*-?\s*[A-Z]{2,4}\s*-?\s*\d{3,6}(?!\d)|\d{3,6}\s*-?\s*[A-Z]{2,8}(?![A-Z\d])", re.I)
+# country, number), or a Jordanian plate, all digits: "60-81924", maybe followed by the country ("60-87988
+# JORDAN"); its dash is required, so a stray number does not read as a plate. Only this much of each
+# "/"-separated part is kept: the OCR sometimes runs the next box into the line, which put a consignee's
+# name or a stray "NEE" in the vehicle number.
+DIGIT_PLATE = re.compile(r"(\d{1,3})\s*-\s*(\d{3,6})(?![\d-])(?:\s+(JORDAN|IRAQ|SYRIA|KSA|OMAN|KUWAIT|LEBANON|YEMEN))?(?![A-Z])", re.I)
+PLATE = re.compile(r"\d{1,3}\s*-?\s*[A-Z]{2,4}\s*-?\s*\d{3,6}(?!\d)|\d{3,6}\s*-?\s*[A-Z]{2,8}(?![A-Z\d])|" + DIGIT_PLATE.pattern, re.I)
 PLATE_TAIL = re.compile(r"^[\s.:]*(N\s*E\s*E?\s*D?)?[\s.:]*$", re.I)  # a cut-off "NEED" after the last plate
 
 
 def _plate(text: str) -> str:
-    """'18627-DXB' -> '18627 DXB', '82-SYR-33814' -> '82 SYR 33814'."""
+    """'18627-DXB' -> '18627 DXB', '82-SYR-33814' -> '82 SYR 33814', '60-87988 jordan' -> '60-87988 JORDAN'."""
+    digits = DIGIT_PLATE.fullmatch(text.strip())
+    if digits:
+        return " ".join(filter(None, [f"{digits.group(1)}-{digits.group(2)}", (digits.group(3) or "").upper()]))
     collapsed = re.sub(r"[\s-]+", "", text).upper()
     return re.sub(r"(?<=\d)(?=[A-Z])|(?<=[A-Z])(?=\d)", " ", collapsed)
 

@@ -1389,7 +1389,6 @@ async function saveScan(env: Env, user: User, body: any) {
     const data: Record<string, any> = { [named("Exit No")]: exitNo };
     for (const [column, value] of Object.entries(updates)) data[named(column)] = value;
     checkOrderChange(user, hm, asLinked({}), data, NOT_ORDER);
-    if ("EST NUMBER" in updates && !orderEst) rejectTakenEst(rows, hm, updates["EST NUMBER"]);
     stmts.push(
       env.DB.prepare("INSERT INTO rows(rownum, bl_key, data) VALUES (?, ?, ?)").bind(rownum, blHeader ? blKeyOf(data[blHeader]) : "", JSON.stringify(data)),
       auditStmt(env, user, "row.create", rownum, `Added row ${rownum} ${origin}${source}`, diffFields({}, data))
@@ -1483,7 +1482,7 @@ async function createEntry(env: Env, user: User, body: any) {
 
   const data: Record<string, any> = {};
   for (const [column, value] of Object.entries(filled)) data[hm.get(column.toLowerCase()) ?? column] = value;
-  checkOrderChange(user, hm, {}, data, false);
+  checkOrderChange(user, hm, {}, data, NOT_ORDER);
   const rownum = await nextRownum(env);
   await env.DB.batch([
     env.DB.prepare("INSERT INTO rows(rownum, bl_key, data) VALUES (?, ?, ?)").bind(rownum, blHeader ? blKeyOf(data[blHeader]) : "", JSON.stringify(data)),
@@ -1547,7 +1546,6 @@ async function updateEntry(env: Env, user: User, body: any) {
     else data[header(column)] = value;
   }
   checkOrderChange(user, hm, before, data, await orderContext(env, rows, rownum));
-  if ("EST NUMBER" in values) rejectTakenEst(rows, hm, values["EST NUMBER"], rownum);
   const changes = diffFields(before, data);
   if (!Object.keys(changes).length) return { success: true, row: rownum, fieldsUpdated: [] };
   await env.DB.batch([
@@ -1683,7 +1681,9 @@ function checkOrderChange(user: User, hm: Map<string, string>, before: any, afte
   ORDER_STEPS.forEach((step, i) => {
     const changed = step.columns.filter((c) => cleanText(cellOf(before, hm, c)) !== cleanText(cellOf(after, hm, c)));
     if (!changed.length) return;
-    if (!inTeam(user, step.team)) throw new HttpError(403, `Only ${teamLabel(step.team)} can enter the ${step.label}.`);
+    // Outside an order, Customs may also put the EST number on a shipment: it is on its documents.
+    const customsEst = step.id === "est" && !ctx.isOrder && inTeam(user, "customs");
+    if (!inTeam(user, step.team) && !customsEst) throw new HttpError(403, `Only ${teamLabel(step.team)} can enter the ${step.label}.`);
     if (!ctx.isOrder) return;
     if (ctx.held) throw new HttpError(409, "This order is on hold. Sales can take it off hold.");
     if (ctx.parent && i < DISPATCH_FROM) throw new HttpError(409, `The ${step.label} is entered on the order itself (row ${ctx.orderRow}), not on a further dispatch.`);
@@ -1723,11 +1723,16 @@ function orderValue(column: string, raw: any): any {
   return value;
 }
 
-function rejectTakenEst(rows: RowRec[], hm: Map<string, string>, est: any, ignoreRow?: number) {
+// One EST number is one order: refused when another order (not counting its own dispatches) already
+// has it. Register rows are not checked: an EST can have several shipments, each with its own
+// export declaration and documents, and they all carry the EST.
+async function rejectTakenEst(env: Env, rows: RowRec[], hm: Map<string, string>, est: any, ignoreRow?: number) {
   const key = estKey(est);
   if (!key) return;
-  const other = rows.find((r) => r.rownum !== ignoreRow && estKey(cellOf(JSON.parse(r.data), hm, "EST NUMBER")) === key);
-  if (other) throw new HttpError(409, `EST ${cleanText(est)} is already in the register, on row ${other.rownum}.`);
+  const { results } = await env.DB.prepare("SELECT rownum FROM orders WHERE parent IS NULL").all();
+  const orderRows = new Set((results || []).map((o: any) => o.rownum));
+  const other = rows.find((r) => r.rownum !== ignoreRow && orderRows.has(r.rownum) && estKey(cellOf(JSON.parse(r.data), hm, "EST NUMBER")) === key);
+  if (other) throw new HttpError(409, `EST ${cleanText(est)} already has an order (row ${other.rownum}). Open it on the Orders page.`);
 }
 
 // Every order with its step values and its dispatches (the order's own row first, then each
@@ -1836,7 +1841,7 @@ async function createOrder(env: Env, user: User, body: any) {
 
   const { headers } = await loadHeaders(env);
   const hm = headerMapOf(headers);
-  rejectTakenEst(await loadRows(env), hm, est);
+  await rejectTakenEst(env, await loadRows(env), hm, est);
 
   const named = (column: string) => hm.get(column.toLowerCase()) ?? column;
   const data: Record<string, any> = { [named("EST NUMBER")]: est };
@@ -1890,7 +1895,7 @@ async function updateOrder(env: Env, user: User, body: any) {
   }
   if ("EST NUMBER" in values) {
     if (values["EST NUMBER"] === null) throw new HttpError(422, "An order needs its EST number.");
-    rejectTakenEst(rows, hm, values["EST NUMBER"], rownum);
+    await rejectTakenEst(env, rows, hm, values["EST NUMBER"], rownum);
   }
 
   const after = { ...before };
@@ -2581,9 +2586,18 @@ async function recordDocument(env: Env, user: User, payload: any, exitNo: string
 
 async function listDocuments(env: Env) {
   const { results } = await env.DB.prepare(
-    "SELECT id, filename, content_type AS contentType, size, pages, scanned_at AS scannedAt, scanned_by AS scannedBy, exit_no AS exitNo, rownum FROM documents ORDER BY scanned_at DESC LIMIT 5000"
+    "SELECT d.id, d.filename, d.content_type AS contentType, d.size, d.pages, d.scanned_at AS scannedAt, d.scanned_by AS scannedBy, d.exit_no AS exitNo, d.rownum, r.data FROM documents d LEFT JOIN rows r ON r.rownum = d.rownum ORDER BY d.scanned_at DESC LIMIT 5000"
   ).all();
-  return { documents: results || [], viewable: Boolean(signerKey(env)) };
+  // The EST and cheque number of the row each document is saved to, so a search finds every
+  // document of an EST (an EST can have several shipments) or of a cheque.
+  const { headers } = await loadHeaders(env);
+  const hm = headerMapOf(headers);
+  const documents = (results || []).map(({ data, ...doc }: any) => {
+    const row = data ? JSON.parse(data) : {};
+    const text = (column: string) => (isBlankCell(cellOf(row, hm, column)) ? "" : cleanText(cellOf(row, hm, column)));
+    return { ...doc, est: text("EST NUMBER"), cheque: text("CHEQUE NUMBER") };
+  });
+  return { documents, viewable: Boolean(signerKey(env)) };
 }
 
 function signerKey(env: Env): { client_email: string; private_key: string } | null {
