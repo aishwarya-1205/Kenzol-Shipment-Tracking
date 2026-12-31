@@ -36,6 +36,8 @@ const META = {
   "PM RECEIVED DATE": { label: "PM received", kind: "date" },
   "PRODUCTION EXPECTED DATE": { label: "Production expected", kind: "date" },
   "PRODUCTION ACTUAL DATE": { label: "Production done", kind: "date" },
+  "PM DELAY REASON": { label: "PM delay reason", kind: "text" },
+  "PRODUCTION DELAY REASON": { label: "Production delay reason", kind: "text" },
   "LOADING EXPECTED DATE": { label: "Loading expected", kind: "date" },
   "LOADING ACTUAL DATE": { label: "Loading done", kind: "date" },
   "PL NUMBER": { label: "PL no.", kind: "mono" },
@@ -53,7 +55,7 @@ const GROUPS = [
   { title: "Declaration", keys: ["Date", "Exit No", "TYPE", "EST NUMBER", "CONSIGNEE NAME", "Agent Name"] },
   { title: "Voyage", keys: ["BL NUMBER", "Shipping Line", "point of loading", "Destination", "VESSEL ETD", "VESSEL ETA", "NO. OF CONTAINERS", "Container No"] },
   { title: "Cheque and payment", keys: ["CHEQUE NUMBER", "CHEQUE AMOUNT", "CHEQUE DATE", "REFUND STATUS", "PAYMENT STATUS", "TELEX STATUS"] },
-  { title: "Order", keys: ["INVOICE NUMBER", "PM ORDERED DATE", "PM EXPECTED DATE", "PM RECEIVED DATE", "PRODUCTION EXPECTED DATE", "PRODUCTION ACTUAL DATE", "LOADING EXPECTED DATE", "LOADING ACTUAL DATE", "PL NUMBER", "INVOICE PAYMENT"] }
+  { title: "Order", keys: ["INVOICE NUMBER", "PM ORDERED DATE", "PM EXPECTED DATE", "PM RECEIVED DATE", "PRODUCTION EXPECTED DATE", "PRODUCTION ACTUAL DATE", "PM DELAY REASON", "PRODUCTION DELAY REASON", "LOADING EXPECTED DATE", "LOADING ACTUAL DATE", "PL NUMBER", "INVOICE PAYMENT"] }
 ];
 
 const COLUMNS_KEY = "kenzol-register-columns";

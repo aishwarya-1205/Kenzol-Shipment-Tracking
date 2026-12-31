@@ -31,6 +31,24 @@ const BOARD = [
   ["INVOICE PAYMENT", "Payment"]
 ];
 
+// A step done later than expected needs the reason for the delay (the server refuses it without).
+const DELAYS = {
+  "pm-received": { actual: "PM RECEIVED DATE", expected: "PM EXPECTED DATE", reason: "PM DELAY REASON" },
+  "production-done": { actual: "PRODUCTION ACTUAL DATE", expected: "PRODUCTION EXPECTED DATE", reason: "PRODUCTION DELAY REASON" }
+};
+const isLate = (actual, expected) => Boolean(actual && expected && String(actual).slice(0, 10) > String(expected).slice(0, 10));
+const daysLate = (actual, expected) => Math.round((Date.parse(String(actual).slice(0, 10)) - Date.parse(String(expected).slice(0, 10))) / 864e5);
+
+function ReasonField({ actual, expected, value, onChange, disabled }) {
+  const late = daysLate(actual, expected);
+  return (
+    <label className="form-field delay-reason">
+      <span>Reason for the delay ({late} {late === 1 ? "day" : "days"} late)</span>
+      <input value={value} onChange={(event) => onChange(event.target.value)} required maxLength={300} disabled={disabled} autoComplete="off" placeholder="Why was it later than expected?" />
+    </label>
+  );
+}
+
 const TABS = [
   { id: "mine", label: "Waiting for me" },
   { id: "open", label: "In progress" },
@@ -256,7 +274,13 @@ function StatusBoard({ orders, data, onOpen }) {
                       ? o.pos.map((p) => (p[poKey] ? formatDate(p[poKey]) : "–")).join(", ")
                       : show(column, column in d.values ? d.values[column] : o.values[column]);
                     const pending = column === "INVOICE PAYMENT" && value === "Pending";
-                    return <td key={column} className={`nowrap ${FIELDS[column]?.date ? "" : "mono"} ${pending ? "text-accent" : ""}`}>{value || <span className="muted">–</span>}</td>;
+                    const reasons = column === "PM RECEIVED DATE" ? o.pos.filter((p) => p.delayReason).map((p) => (o.pos.length > 1 ? `PO ${p.n}: ${p.delayReason}` : p.delayReason))
+                      : column === "PRODUCTION ACTUAL DATE" && o.values["PRODUCTION DELAY REASON"] ? [o.values["PRODUCTION DELAY REASON"]] : [];
+                    return (
+                      <td key={column} className={`nowrap ${FIELDS[column]?.date ? "" : "mono"} ${pending || reasons.length ? "text-accent" : ""}`} title={reasons.length ? `Delayed: ${reasons.join("; ")}` : undefined}>
+                        {value || <span className="muted">–</span>}{reasons.length > 0 && " · late"}
+                      </td>
+                    );
                   })}
                   <td className="nowrap">{exits.length ? exits.join(", ") : <span className="muted">None yet</span>}</td>
                   <td className="nowrap">
@@ -506,10 +530,14 @@ function OrderPanel({ order, data, user, onClose, onSaved, onOpenRow, onUploadEx
 }
 
 // Saving one PO's date: the first PO's dates are columns of the order's row, a further PO is its own record.
-const savePo = (act, order, po, column, value) =>
+const savePo = (act, order, po, column, value, reason) =>
   po.id
-    ? act(`po${po.n}`, "/api/orders/po/update", { id: po.id, [column === "PM EXPECTED DATE" ? "expected" : "received"]: value })
-    : act(`po${po.n}`, "/api/orders/update", { row: order.row, values: { [column]: value }, original: { [column]: order.values[column] ?? null } });
+    ? act(`po${po.n}`, "/api/orders/po/update", { id: po.id, [column === "PM EXPECTED DATE" ? "expected" : "received"]: value, ...(reason !== undefined ? { delayReason: reason } : {}) })
+    : act(`po${po.n}`, "/api/orders/update", {
+        row: order.row,
+        values: { [column]: value, ...(reason !== undefined ? { "PM DELAY REASON": reason } : {}) },
+        original: { [column]: order.values[column] ?? null }
+      });
 
 function StepHead({ step, done, unlocked, mayEdit, teamLabel, status }) {
   return (
@@ -524,25 +552,32 @@ function StepHead({ step, done, unlocked, mayEdit, teamLabel, status }) {
 
 // One line per PO: its date, editable by Purchase, saved on its own.
 // value: the saved date; start: what the input begins with when nothing is saved yet.
-function PoDateLine({ label, hint, value, start = "", mayEdit, disabled, saving, button, onSave, onRemove }) {
+// lateAfter: the expected date; a date after it asks for the reason for the delay (savedReason).
+function PoDateLine({ label, hint, value, start = "", lateAfter = null, savedReason = "", mayEdit, disabled, saving, button, onSave, onRemove }) {
   const [date, setDate] = useState(value || start);
+  const [reason, setReason] = useState(savedReason);
   useEffect(() => setDate(value || start), [value, start]);
+  useEffect(() => setReason(savedReason), [savedReason]);
+  const late = lateAfter !== null && isLate(date, lateAfter);
   if (!mayEdit) {
     return (
       <div className="po-line">
         <strong>{label}</strong>
         <span>{value ? formatDate(value) : <span className="muted">Not yet</span>}</span>
         {hint && <span className="muted">{hint}</span>}
+        {savedReason && <span className="delay-note">Delayed: {savedReason}</span>}
       </div>
     );
   }
+  const changed = date !== (value || "") || (late && reason.trim() !== savedReason);
   return (
-    <form className="po-line" onSubmit={(event) => { event.preventDefault(); if (date && date !== (value || "")) onSave(date); }}>
+    <form className="po-line" onSubmit={(event) => { event.preventDefault(); if (date && changed && (!late || reason.trim())) onSave(date, lateAfter === null ? undefined : late ? reason.trim() : ""); }}>
       <strong>{label}</strong>
       <input type="date" value={date} onChange={(event) => setDate(event.target.value)} disabled={disabled} aria-label={label} />
-      <button type="submit" className="btn btn-sm btn-primary" disabled={disabled || !date || date === (value || "")}>{saving && <Spinner />} {button(Boolean(value))}</button>
+      <button type="submit" className="btn btn-sm btn-primary" disabled={disabled || !date || !changed || (late && !reason.trim())}>{saving && <Spinner />} {button(Boolean(value))}</button>
       {onRemove && <button type="button" className="btn btn-sm" onClick={onRemove} disabled={disabled}>Remove</button>}
       {hint && <span className="muted">{hint}</span>}
+      {late && <ReasonField actual={date} expected={lateAfter} value={reason} onChange={setReason} disabled={disabled} />}
     </form>
   );
 }
@@ -616,11 +651,13 @@ function PmReceivedStep({ step, order, done, unlocked, mayEdit, teamLabel, savin
               // Starts at today, so the usual case is one click; another day can be picked.
               value={po.received}
               start={todayIso()}
+              lateAfter={po.expected}
+              savedReason={po.delayReason || ""}
               mayEdit={mayEdit}
               disabled={disabled}
               saving={saving === `po${po.n}`}
               button={() => (po.received ? "Save" : "PM received")}
-              onSave={(value) => savePo(act, order, po, "PM RECEIVED DATE", value)}
+              onSave={(value, reason) => savePo(act, order, po, "PM RECEIVED DATE", value, reason)}
             />
           ))}
           {!done && unlocked && <p className="muted order-step-hint">{several ? "Production is told once every PO's PM is received." : "Saving tells Production."}</p>}
@@ -637,6 +674,12 @@ function OrderStep({ step, current, orderValues, done, unlocked, mayEdit, teamLa
   const start = useMemo(() => (step.id === "pm-received" && !initial["PM RECEIVED DATE"] ? { ...initial, "PM RECEIVED DATE": todayIso() } : initial), [step, initial]);
   const [values, setValues] = useState(start);
   useEffect(() => setValues(start), [start]);
+  const delay = DELAYS[step.id];
+  const savedReason = delay ? String(current[delay.reason] ?? "") : "";
+  const [reason, setReason] = useState(savedReason);
+  useEffect(() => setReason(savedReason), [savedReason]);
+  const late = Boolean(delay) && isLate(values[delay.actual], current[delay.expected]);
+  const reasonChanged = late && reason.trim() !== savedReason;
   const changed = step.columns.filter((c) => (values[c] ?? "").trim() !== initial[c]);
   const status = done ? "Done"
     : !unlocked ? "Not yet"
@@ -656,7 +699,11 @@ function OrderStep({ step, current, orderValues, done, unlocked, mayEdit, teamLa
           className="order-step-form"
           onSubmit={(event) => {
             event.preventDefault();
-            if (changed.length) onSave(Object.fromEntries(changed.map((c) => [c, values[c].trim()])), Object.fromEntries(changed.map((c) => [c, current[c] ?? null])));
+            if (!changed.length && !reasonChanged) return;
+            if (late && !reason.trim()) return;
+            const out = Object.fromEntries(changed.map((c) => [c, values[c].trim()]));
+            if (delay && (late || savedReason)) out[delay.reason] = late ? reason.trim() : "";
+            onSave(out, Object.fromEntries(changed.map((c) => [c, current[c] ?? null])));
           }}
         >
           {step.id === "pm-received" && !done && orderValues["PM EXPECTED DATE"] && (
@@ -682,7 +729,8 @@ function OrderStep({ step, current, orderValues, done, unlocked, mayEdit, teamLa
               )}
             </label>
           ))}
-          <button type="submit" className="btn btn-primary" disabled={disabled || !changed.length}>
+          {late && <ReasonField actual={values[delay.actual]} expected={current[delay.expected]} value={reason} onChange={setReason} disabled={disabled} />}
+          <button type="submit" className="btn btn-primary" disabled={disabled || (!changed.length && !reasonChanged) || (late && !reason.trim())}>
             {saving ? <Spinner /> : step.id === "pm-received" && !done ? <Check size={15} /> : null} {step.id === "pm-received" && !done ? "PM received" : done ? "Save changes" : "Save"}
           </button>
         </form>
@@ -694,6 +742,7 @@ function OrderStep({ step, current, orderValues, done, unlocked, mayEdit, teamLa
               <dd>{show(column, current[column]) || <span className="muted">Not entered</span>}</dd>
             </div>
           ))}
+          {savedReason && <div><dt>Reason for the delay</dt><dd className="delay-note">{savedReason}</dd></div>}
         </dl>
       )}
     </li>

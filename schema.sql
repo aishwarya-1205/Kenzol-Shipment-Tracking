@@ -119,6 +119,7 @@ CREATE TABLE IF NOT EXISTS order_pos (
   expected   TEXT NOT NULL,
   received   TEXT,
   created_at TEXT NOT NULL,
-  created_by TEXT NOT NULL
+  created_by TEXT NOT NULL,
+  delay_reason TEXT                 -- why the PM arrived after its expected date
 );
 CREATE INDEX IF NOT EXISTS order_pos_order ON order_pos(order_row);

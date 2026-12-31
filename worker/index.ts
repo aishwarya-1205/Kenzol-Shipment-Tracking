@@ -1054,6 +1054,7 @@ const EXPORT_ORDER = [
   "BL NUMBER", "Shipping Line", "point of loading", "Destination", "VESSEL ETD", "VESSEL ETA", "NO. OF CONTAINERS", "Container No",
   "CHEQUE NUMBER", "CHEQUE AMOUNT", "CHEQUE DATE", "REFUND STATUS", "PAYMENT STATUS", "TELEX STATUS",
   "PM ORDERED DATE", "PM EXPECTED DATE", "PM RECEIVED DATE", "PRODUCTION EXPECTED DATE", "PRODUCTION ACTUAL DATE",
+  "PM DELAY REASON", "PRODUCTION DELAY REASON",
   "LOADING EXPECTED DATE", "LOADING ACTUAL DATE", "PL NUMBER", "INVOICE NUMBER", "INVOICE PAYMENT",
 ];
 // Column widths in characters. Long text wraps inside its own column: without that, Excel lets it
@@ -1065,7 +1066,7 @@ const EXPORT_WIDTH: Record<string, number> = {
   "refund status": 12, "payment status": 12, "telex status": 12,
   "invoice number": 16, "pm ordered date": 12, "pm expected date": 12, "pm received date": 12,
   "production expected date": 12, "production actual date": 12, "loading expected date": 12, "loading actual date": 12,
-  "pl number": 16, "invoice payment": 12,
+  "pl number": 16, "invoice payment": 12, "pm delay reason": 30, "production delay reason": 30,
 };
 const AMOUNT_COLUMNS = new Set(["cheque amount"]);
 
@@ -1631,9 +1632,24 @@ const DISPATCH_STEPS = ORDER_STEPS.slice(DISPATCH_FROM);
 const DISPATCH_COLUMNS = DISPATCH_STEPS.flatMap((s) => s.columns);
 const ORDER_DATE_COLUMNS = ["PM ORDERED DATE", "PM EXPECTED DATE", "PM RECEIVED DATE", "PRODUCTION EXPECTED DATE", "PRODUCTION ACTUAL DATE", "LOADING EXPECTED DATE", "LOADING ACTUAL DATE"];
 
+// A step done later than expected needs the reason for the delay: the PM received after its expected
+// date, or production done after its expected date. The reason is a column of the order's row.
+const DELAYS = [
+  { step: "pm-received", actual: "PM RECEIVED DATE", expected: "PM EXPECTED DATE", reason: "PM DELAY REASON", what: "PM arrived" },
+  { step: "production-done", actual: "PRODUCTION ACTUAL DATE", expected: "PRODUCTION EXPECTED DATE", reason: "PRODUCTION DELAY REASON", what: "production finished" },
+];
+const DELAY_COLUMNS = DELAYS.map((d) => d.reason);
+// True when the actual date is after the expected one (both YYYY-MM-DD, or anything toIsoDate reads).
+const isLate = (actual: any, expected: any) => {
+  const a = toIsoDate(cleanText(actual)), e = toIsoDate(cleanText(expected));
+  return Boolean(a && e && a > e);
+};
+
 // Register columns a team owns that are not an order step: only that team may change them, on any row.
 const TEAM_COLUMNS = [
   { team: "purchase", label: "PM ordered date", column: "PM ORDERED DATE" },
+  { team: "purchase", label: "reason for the PM delay", column: "PM DELAY REASON" },
+  { team: "production", label: "reason for the production delay", column: "PRODUCTION DELAY REASON" },
 ];
 
 const teamsOf = (user: User) => (user.role === "admin" ? TEAM_IDS : user.teams);
@@ -1685,6 +1701,13 @@ function checkOrderChange(user: User, hm: Map<string, string>, before: any, afte
       throw new HttpError(403, `Only ${teamLabel(owned.team)} can enter the ${owned.label}.`);
     }
   }
+  // A date entered later than expected needs its reason (on any row, so the register form too).
+  for (const d of DELAYS) {
+    const changed = cleanText(cellOf(before, hm, d.actual)) !== cleanText(cellOf(after, hm, d.actual));
+    if (changed && isLate(cellOf(after, hm, d.actual), cellOf(after, hm, d.expected)) && isBlankCell(cellOf(after, hm, d.reason))) {
+      throw new HttpError(422, `The ${d.what} after the expected date: enter the reason for the delay.`, { needsReason: d.reason });
+    }
+  }
   // On a further dispatch the order's own steps are those of the order's row.
   const own = stepsDone(after, hm);
   const done = ctx.parent ? stepsDone(ctx.parent, hm).map((d, i) => (i < DISPATCH_FROM ? d : own[i])) : own;
@@ -1719,7 +1742,7 @@ function newHeaderStmts(env: Env, headers: string[], columns: string[]) {
 function orderValue(column: string, raw: any): any {
   const value = String(raw ?? "").trim();
   if (!value) return null;
-  if (value.length > 80) throw new HttpError(422, `'${column}' is too long.`);
+  if (value.length > (DELAY_COLUMNS.includes(column) ? 300 : 80)) throw new HttpError(422, `'${column}' is too long.`);
   if (ORDER_DATE_COLUMNS.includes(column)) {
     const iso = toIsoDate(value);
     if (!iso) throw new HttpError(422, `'${column}' must be a valid date.`);
@@ -1775,7 +1798,7 @@ async function loadOrders(env: Env) {
     exportsByEst.set(key, list);
   }
   const all = (results || []) as any[];
-  const { results: poRows } = await env.DB.prepare("SELECT id, order_row, expected, received, created_at, created_by FROM order_pos ORDER BY id").all();
+  const { results: poRows } = await env.DB.prepare("SELECT id, order_row, expected, received, delay_reason, created_at, created_by FROM order_pos ORDER BY id").all();
   const posOf = new Map<number, any[]>();
   for (const p of (poRows || []) as any[]) posOf.set(p.order_row, [...(posOf.get(p.order_row) ?? []), p]);
   const childrenOf = new Map<number, any[]>();
@@ -1789,8 +1812,8 @@ async function loadOrders(env: Env) {
     // Every PO: the first from the order's row, then the further ones.
     const isoOf = (column: string) => (isBlankCell(cellOf(data, hm, column)) ? null : toIsoDate(cleanText(cellOf(data, hm, column))));
     const pos = [
-      { n: 1, id: null, expected: isoOf("PM EXPECTED DATE"), received: isoOf("PM RECEIVED DATE") },
-      ...(posOf.get(r.rownum) ?? []).map((p, k) => ({ n: k + 2, id: p.id, expected: p.expected, received: p.received, createdBy: p.created_by })),
+      { n: 1, id: null, expected: isoOf("PM EXPECTED DATE"), received: isoOf("PM RECEIVED DATE"), delayReason: text("PM DELAY REASON") },
+      ...(posOf.get(r.rownum) ?? []).map((p, k) => ({ n: k + 2, id: p.id, expected: p.expected, received: p.received, delayReason: p.delay_reason || "", createdBy: p.created_by })),
     ];
     if (pos.some((p) => !p.received)) done[PM_RECEIVED_STEP] = false;
     const held = r.held_at ? { at: r.held_at, by: r.held_by, reason: r.hold_reason || "" } : null;
@@ -1826,7 +1849,7 @@ async function loadOrders(env: Env) {
       consignee: text("CONSIGNEE NAME"),
       agent: text("Agent Name"),
       exitNo: text("Exit No"),
-      values: valuesOf(data, ORDER_COLUMNS),
+      values: valuesOf(data, [...ORDER_COLUMNS, ...DELAY_COLUMNS]),
       done,
       held,
       cancelled,
@@ -1893,7 +1916,7 @@ async function updateOrder(env: Env, user: User, body: any) {
   }
   const values: Record<string, any> = {};
   for (const [column, raw] of Object.entries(body.values)) {
-    if (!ORDER_COLUMNS.includes(column)) throw new HttpError(422, `'${column}' is not an order step.`);
+    if (!ORDER_COLUMNS.includes(column) && !DELAY_COLUMNS.includes(column)) throw new HttpError(422, `'${column}' is not an order step.`);
     values[column] = orderValue(column, raw);
   }
   const { headers } = await loadHeaders(env);
@@ -2006,15 +2029,20 @@ async function updatePo(env: Env, user: User, body: any) {
   const expected = "expected" in body ? orderValue("PM EXPECTED DATE", body.expected) : po.expected;
   const received = "received" in body ? orderValue("PM RECEIVED DATE", body.received) : po.received;
   if (expected === null) throw new HttpError(422, "A PO needs the date its PM is expected.");
+  const reason = "delayReason" in body ? (String(body.delayReason ?? "").trim().replace(/\s+/g, " ").slice(0, 300) || null) : po.delay_reason;
+  if (received && received !== po.received && isLate(received, expected) && !reason) {
+    throw new HttpError(422, "The PM arrived after the expected date: enter the reason for the delay.", { needsReason: "delayReason" });
+  }
   if (po.received && !received && !isBlankCell(cellOf(data, hm, "PRODUCTION EXPECTED DATE"))) {
     throw new HttpError(409, "The PM received date cannot be cleared: production is already planned.");
   }
-  if (expected === po.expected && received === po.received) return { success: true };
+  if (expected === po.expected && received === po.received && reason === po.delay_reason) return { success: true };
   const changes: Record<string, any> = {};
+  if (reason !== po.delay_reason) changes["PM DELAY REASON"] = { from: po.delay_reason, to: reason };
   if (expected !== po.expected) changes["PM EXPECTED DATE"] = { from: po.expected, to: expected };
   if (received !== po.received) changes["PM RECEIVED DATE"] = { from: po.received, to: received };
   await env.DB.batch([
-    env.DB.prepare("UPDATE order_pos SET expected = ?, received = ? WHERE id = ?").bind(expected, received, po.id),
+    env.DB.prepare("UPDATE order_pos SET expected = ?, received = ?, delay_reason = ? WHERE id = ?").bind(expected, received, reason, po.id),
     auditStmt(env, user, "order.po", po.order_row, `Changed a PO on EST ${est}: ${Object.keys(changes).join(", ")}`, changes),
     metaSet(env, "modified_at", new Date().toISOString()),
   ]);

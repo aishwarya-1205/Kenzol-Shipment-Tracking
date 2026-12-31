@@ -77,3 +77,8 @@
 .po-line strong { min-width: 170px; font-weight: 500; }
 .po-line input[type="date"] { width: auto; }
 .po-add { justify-self: start; }
+
+/* Reason for a delay: asked when a date is later than expected. */
+.delay-reason { flex: 1 1 100%; }
+.delay-reason input { width: 100%; }
+.delay-note { color: var(--accent-ink); }
